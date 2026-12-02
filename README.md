@@ -1,6 +1,39 @@
 # prDefense
 
-研究基于掌纹识别分类任务训练的 ResNet-18 和 VGG-16 模型在推理测试时的防御方法研究。
+研究掌纹识别模型（ResNet-18 / VGG-16）在推理阶段的对抗防御。当前主线方法是
+**Gabor 身份锚点 + 深度原型修正**：用对扰动更稳定的多尺度 Gabor 方向特征检索
+身份，再用该身份的深度特征原型修正受扰的 CNN 特征方向，最后由原分类头重新预测。
+方法细节见 [Gabor 身份锚点 + 深度原型修正](#gabor-身份锚点--深度原型修正当前方法)。
+
+## 项目结构
+
+```text
+prDefense/
+├── attacks/                     # PGD / BIM / CW / APGD 无目标攻击
+├── configs/                     # 模型登记、评估与攻击参数
+├── data/                        # 同济掌纹数据加载
+├── defense/
+│   ├── identity_anchor.py       # 当前方法：注册、检索、原型修正
+│   ├── gabor.py                 # 多尺度多方向 Gabor 滤波器组与方向码
+│   ├── guided.py                # Gabor 引导滤波（探索基线）
+│   ├── features.py              # 分类层前的嵌入提取
+│   ├── lowpass.py               # 频域低通
+│   └── spectral.py              # 频谱梯度图（SGM）
+├── evaluations/                 # 识别率、配对特征/图像指标
+├── models/                      # 网络结构与权重加载
+├── scripts/
+│   ├── evaluate.py              # 模型识别率复现
+│   ├── generate_adv.py          # 对抗样本生成
+│   ├── evaluate_anchor_correction.py   # 当前方法评估
+│   └── explorations/            # 第一阶段探索脚本（历史分析用）
+├── tests/                       # 模块自检（unittest）
+├── utils/                       # 特征、对抗样本发现、配对分析工具
+├── requirements.txt
+└── README.md
+```
+
+`scripts/` 只保留日常入口；第一阶段的假设检验与方向性实验统一归档在
+`scripts/explorations/`，不影响当前方法的推理路径。
 
 ## 已训练模型
 
@@ -59,7 +92,154 @@ python scripts/generate_adv.py --attack apgd --model resnet18 --steps 30
 - `attack_success_pct`（条件 ASR）：分母是干净预测正确的图片数，分子要求干净预测正确且对抗预测错误；原本模型就分错的图片不计入分子，也不计入分母。
 - `all_misclassified_pct`：全样本口径，分母是全部图片，包含原本就分错的图片。`adv_top1_pct` 同样按全部样本统计，因此不能把 `100 - adv_top1_pct` 当作攻击成功率。
 
-已经生成过的结果不需要重新跑攻击：`python scripts/backfill_metrics.py` 会从 `metadata.csv` 重算并写回每次运行的 `summary.csv` 与 `run_info.json`；加 `--combined` 会再生成 `outputs/adv/all_runs.csv` 横向汇总表，`--dry-run` 只检查不写文件。
+已经生成过的结果不需要重新跑攻击：本地保留的 `utils/backfill_metrics.py` 会从
+`metadata.csv` 重算并写回每次运行的 `summary.csv` 与 `run_info.json`；加
+`--combined` 会再生成 `outputs/adv/all_runs.csv` 横向汇总表，`--dry-run`
+只检查不写文件。该脚本是开发期工具，未纳入版本跟踪。
+
+## Gabor 身份锚点 + 深度原型修正（当前方法）
+
+### 动机
+
+实验发现：对抗扰动足以让 ResNet-18 把掌纹认错，但同一张图的多尺度 Gabor
+方向特征仍可能保留足够的身份信息；而深度特征在受扰后方向会偏移，长度本身
+不是主要问题。因此用 Gabor 特征找“这张图最像哪个已注册身份”，再用该身份的
+干净深度原型把受扰特征的方向拉回去。
+
+### 注册阶段
+
+对 session1 的每张干净掌纹同时提取两种表示：
+
+- **Gabor 描述子**：多尺度、多方向竞争方向码（默认 `max` 规则，λ=4/6/8/12/16/24、
+  6 方向）按 4×4 分块统计方向直方图，拼接后逐图 L2 归一化。逐张保留，用于检索；
+- **深度原型**：冻结 CNN 分类层之前的嵌入向量。同一身份的向量先逐图 L2
+  归一化，再求均值并重新归一化，得到该身份的单位原型 \(p_c\)。
+
+Gabor 描述子与 CNN 向量不在同一空间，二者通过“注册身份”关联，因此不需要
+直接比较两种特征。
+
+### 测试与修正
+
+对查询图同时提取 Gabor 描述子和深度特征 \(z\)。Gabor 描述子与注册图做余弦
+匹配，取得分最高的身份作为锚点 \(c^\*\)，取该身份的原型 \(p=p_{c^\*}\)。只调整
+特征方向、保留原长度：
+
+\[
+z_{\mathrm{corr}}
+=\|z\|_2\,
+\frac{(1-\alpha)\hat z+\alpha p}
+     {\|(1-\alpha)\hat z+\alpha p\|_2},
+\qquad \hat z=\frac{z}{\|z\|_2}.
+\]
+
+修正后的向量送入原分类头重新预测。整个过程不更新 CNN 参数，推理时不需要
+攻击类型、扰动预算、真实身份或攻击前的干净图。\(\alpha=0\) 退化为原始特征，
+\(\alpha=1\) 只保留原型方向而沿用查询特征的长度。当前在开发身份上选定
+\(\alpha=0.75\)，所有测试条件共用这个值。
+
+### 运行
+
+```powershell
+python scripts/evaluate_anchor_correction.py
+python scripts/evaluate_anchor_correction.py --model resnet18 --attack cw --epsilon 4
+python scripts/evaluate_anchor_correction.py --sweep-alphas
+python scripts/evaluate_anchor_correction.py --no-attacks --per-image
+python scripts/evaluate_anchor_correction.py --limit 600 --balance-classes --gallery-limit 600 --gallery-balance-classes
+```
+
+默认用 session1 全部 6000 张注册，评估 session2 的干净样本与 `outputs/adv`
+中的全部攻击运行。`--alpha` 可重复指定；`--sweep-alphas` 追加
+0 / 0.25 / 0.5 / 0.75 / 1 的扫描。`--gallery-limit` 只用于快速自检，
+正式实验不要设置。
+
+### 输出与指标
+
+结果写入 `results/anchor_correction/`：
+
+- `session<批次>_<时间>_results.csv`：一行一个「条件 × alpha × 模型」；
+- `_table.csv`：按条件汇总的宽表，含原始、锚点、各 alpha 修正和 oracle 上界；
+- `_per_image.csv`：逐图明细（`--per-image`）；
+- `_run_info.json`：Gabor、alpha、注册/查询集与方法定义。
+
+主要指标：
+
+| 指标 | 含义 |
+| --- | --- |
+| `baseline_top1_pct` | 对抗样本不修正时的 Top-1 |
+| `anchor_top1_pct` | Gabor 余弦检索找到正确身份的比例 |
+| `corrected_top1_pct` | 用检索身份原型修正后的 Top-1 |
+| `corrected_given_anchor_top1_pct` | 只在锚点正确的样本上统计的修正 Top-1 |
+| `oracle_top1_pct` | 用真实标签原型修正的 Top-1，仅作诊断上界，部署不可用；未注册身份不计入，有效样本数见 `oracle_images` |
+| `cosine_before_mean` / `cosine_after_mean` | 修正前后特征与锚点原型的余弦 |
+| `feature_norm_mean` | 修正前后保持不变的深度特征 L2 长度 |
+| `group_top1_pct` | 同一手掌 10 张图平均概率的融合识别率（样本成组时） |
+
+全量 session1→session2 结果（6000 张注册、6000 张查询，\(\alpha=0.75\)，
+单张 Top-1，%）：
+
+| 条件 | ResNet 原始 | ResNet 锚点 | ResNet 修正 | VGG 原始 | VGG 锚点 | VGG 修正 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 干净 | 98.62 | 99.07 | 99.07 | 86.03 | 99.07 | 99.07 |
+| PGD ε=1 | 0.00 | 98.48 | 98.48 | 0.53 | 98.18 | 98.18 |
+| PGD ε=4 | 0.00 | 93.97 | 93.97 | 0.20 | 93.72 | 93.72 |
+| BIM ε=1 | 0.00 | 98.50 | 98.50 | 0.55 | 98.18 | 98.18 |
+| BIM ε=4 | 0.00 | 96.42 | 96.42 | 0.55 | 94.67 | 94.67 |
+| CW ε=1 | 16.37 | 99.02 | 99.02 | 6.50 | 99.05 | 99.05 |
+| CW ε=4 | 0.47 | 98.72 | 98.72 | 0.38 | 98.75 | 98.75 |
+| CW-L2 | 0.02 | 98.52 | 98.52 | 0.00 | 98.48 | 98.48 |
+| APGD ε=1 | 0.00 | 98.27 | 98.27 | 0.38 | 98.02 | 98.02 |
+| APGD ε=4 | 0.00 | 91.03 | 91.03 | 0.15 | 91.48 | 91.48 |
+
+读取自 `results/anchor_correction/session2_20261202_234355_results.csv`
+（本地结果目录不纳入版本跟踪）。几点解读：
+
+- \(\alpha=0.75\) 时，修正 Top-1 在所有条件上等于 Gabor 锚点 Top-1；
+  oracle（真实标签原型）全部为 100%。这说明分类头会把原型方向稳定映射到
+  对应身份，较大 \(\alpha\) 下修正实际上是把预测“路由”到检索身份，方法
+  上限由 Gabor 检索 Rank-1 决定。锚点正确时，修正 Top-1 为 100%。
+- \(\alpha=0.25\) 保留更多原 CNN 证据：ResNet-18 干净 99.57%、CW ε=1
+  99.12%、CW ε=4 86.18%；但对 PGD/BIM/APGD 几乎无效。\(\alpha=0.5\)
+  介于两者之间。\(\alpha\) 控制的是“干净/弱攻击准确率”与“强攻击鲁棒性”
+  的取舍，不是单调的越大越好。
+- 同一手掌 10 张图平均概率的融合识别率在 \(\alpha=0.75\) 下更高：
+  ResNet-18 的攻击条件为 95.67–99.67%，VGG-16 为 97.50–99.67%；
+  例如 APGD ε=4 为 95.67% / 97.50%。
+- 修正后特征与锚点原型的余弦从原始的 0.45–0.90 升到约 0.97–0.99，
+  特征 L2 长度保持不变。
+
+### 代码中调用
+
+```python
+import torch
+
+from defense.identity_anchor import AnchorCorrectionDefense, build_gabor_bank
+from models.manager import load_pretrained
+from utils.attack_runs import make_pixel_dataset
+
+model, _ = load_pretrained('resnet18', device='cuda')
+bank = build_gabor_bank(224, wavelengths=[4, 6, 8, 12, 16, 24],
+                        orientations=6, grid=4, device='cuda')
+gallery = make_pixel_dataset(session=1)          # 输出 [0, 1] 像素图
+defense = AnchorCorrectionDefense.register(model, gallery, bank, 'cuda')
+
+images = torch.rand(8, 3, 224, 224)              # 取值 [0, 1]
+output = defense.analyse(images, alpha=0.75)     # 一次前向，无需重新跑 CNN
+prediction = output.corrected_logits.argmax(1)
+anchor = output.anchor_labels                     # Gabor 检索到的身份
+```
+
+注册数据集必须输出 `[N, 3, H, W]`、取值 `[0, 1]` 的像素图；ImageNet
+归一化在 `defense.identity_anchor` 内部完成。模块自检：
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+## 探索性实验与历史分析
+
+> 以下各节记录第一阶段的方向性探索，脚本已归档到 `scripts/explorations/`。
+> 其中位平面噪声、测试时对比式矫正、特征一致性检测三节的脚本未包含在当前
+> 分支（`backup-before-reset` 分支仍可查），这里保留当时的实验记录供参考。
 
 ## 低通嵌入相似度
 
@@ -69,11 +249,11 @@ python scripts/generate_adv.py --attack apgd --model resnet18 --steps 30
 横轴半径由大到小：
 
 ```powershell
-python scripts/analyze_lpf_similarity.py                  # 两个模型，session2 全部 6000 张
-python scripts/analyze_lpf_similarity.py --limit 1500 --balance-classes  # 抽样并覆盖全部 600 类
-python scripts/analyze_lpf_similarity.py --epsilon 4      # 只保留 ε=4 预算
-python scripts/analyze_lpf_similarity.py --attack pgd --attack cw
-python scripts/analyze_lpf_similarity.py --no-attacks     # 只看干净样本
+python scripts/explorations/analyze_lpf_similarity.py                  # 两个模型，session2 全部 6000 张
+python scripts/explorations/analyze_lpf_similarity.py --limit 1500 --balance-classes  # 抽样并覆盖全部 600 类
+python scripts/explorations/analyze_lpf_similarity.py --epsilon 4      # 只保留 ε=4 预算
+python scripts/explorations/analyze_lpf_similarity.py --attack pgd --attack cw
+python scripts/explorations/analyze_lpf_similarity.py --no-attacks     # 只看干净样本
 ```
 
 低通滤波在 `[0, 1]` 像素空间进行，滤波后再做 ImageNet 归一化；嵌入取分类层之前的表示
@@ -90,13 +270,13 @@ python scripts/analyze_lpf_similarity.py --no-attacks     # 只看干净样本
 中心的距离，以及到本身份局部子空间的重构残差；同时用 PCA、t-SNE 可视化：
 
 ```powershell
-python scripts/analyze_feature_geometry.py                 # 两个模型，session2 全部 6000 张
-python scripts/analyze_feature_geometry.py --limit 1200 --balance-classes
-python scripts/analyze_feature_geometry.py --model resnet18 --epsilon 4
-python scripts/analyze_feature_geometry.py --attack pgd --attack cw --noise-level 1 4
-python scripts/analyze_feature_geometry.py --noise-mode gaussian --noise-level 1
-python scripts/analyze_feature_geometry.py --subspace-variance 0.99 --per-sample
-python scripts/analyze_feature_geometry.py --no-save       # 只打印表格
+python scripts/explorations/analyze_feature_geometry.py                 # 两个模型，session2 全部 6000 张
+python scripts/explorations/analyze_feature_geometry.py --limit 1200 --balance-classes
+python scripts/explorations/analyze_feature_geometry.py --model resnet18 --epsilon 4
+python scripts/explorations/analyze_feature_geometry.py --attack pgd --attack cw --noise-level 1 4
+python scripts/explorations/analyze_feature_geometry.py --noise-mode gaussian --noise-level 1
+python scripts/explorations/analyze_feature_geometry.py --subspace-variance 0.99 --per-sample
+python scripts/explorations/analyze_feature_geometry.py --no-save       # 只打印表格
 ```
 
 对抗样本读取 `outputs/adv/<攻击>/<模型>/<预算>/session<批次>/`，随机噪声在读取时在线
@@ -164,6 +344,9 @@ save_embeddings('results/features/clean.npz', features, labels,
 
 ## 位平面噪声分析（LOTA）
 
+> 当前分支未保留 `defense/bitplane.py` 与 `scripts/analyze_bitplane_noise.py`；
+> 以下为当时的实现与结果记录，代码可在 `backup-before-reset` 分支查看。
+
 借鉴 `learn_from/LOTA` 的位平面分解：取每张图最低 k 位并拉伸成噪声图，再按 LOTA
 的局部差分能量（水平、垂直、两条对角线相邻像素绝对差之和）切块打分。
 `defense/bitplane.py` 把原实现改写为 `[N, C, H, W]`、取值 `[0, 1]` 的批量张量接口；
@@ -200,7 +383,7 @@ energy = bit_plane_energy(images, bits=8)                # [N, 8]，第 0 列是
 ## 多尺度多方向 Gabor 方向响应分析
 
 `defense/gabor.py` 用一组不同波长 λ、不同载波方向的解析 Gabor 滤波器提取掌纹
-局部方向响应，`scripts/analyze_gabor_robustness.py` 对比干净样本与 `outputs/adv`
+局部方向响应，`scripts/explorations/analyze_gabor_robustness.py` 对比干净样本与 `outputs/adv`
 中的对抗样本。只做图像统计、不做模型前向，因此不需要加载模型权重；有 GPU 时
 FFT 会快很多。动机来自掌纹识别中的 CompCode：方向码本身具有身份判别力，因此
 可以问“哪些尺度和方向的方向码在对抗扰动下仍然稳定”，把稳定的方向码当作身份锚点。
@@ -220,12 +403,12 @@ FFT 会快很多。动机来自掌纹识别中的 CompCode：方向码本身具�
   并去掉直流分量。滤波器组一次构造、按批复用。
 
 ```powershell
-python scripts/analyze_gabor_robustness.py                    # 两个模型，全部 6000 张
-python scripts/analyze_gabor_robustness.py --limit 1200 --balance-classes
-python scripts/analyze_gabor_robustness.py --dominance min    # CompCode 式最小响应
-python scripts/analyze_gabor_robustness.py --wavelengths 4 8 16 24 --orientations 8
-python scripts/analyze_gabor_robustness.py --model resnet18 --epsilon 4
-python scripts/analyze_gabor_robustness.py --no-identity --no-save
+python scripts/explorations/analyze_gabor_robustness.py                    # 两个模型，全部 6000 张
+python scripts/explorations/analyze_gabor_robustness.py --limit 1200 --balance-classes
+python scripts/explorations/analyze_gabor_robustness.py --dominance min    # CompCode 式最小响应
+python scripts/explorations/analyze_gabor_robustness.py --wavelengths 4 8 16 24 --orientations 8
+python scripts/explorations/analyze_gabor_robustness.py --model resnet18 --epsilon 4
+python scripts/explorations/analyze_gabor_robustness.py --no-identity --no-save
 ```
 
 `--angles` 可以直接给出方向列表（覆盖 `--orientations`）。`--epsilon` 只保留某个
@@ -286,7 +469,7 @@ hist = orientation_histogram(codes, bank, grid=4)          # [N, S, G, G, O]
 同时用窗口内均值代替逐像素值，从而平均掉细粒度对抗扰动。多尺度版把每个 λ
 分别滤波后取平均。整个过程是确定性的，不做任何迭代优化或对抗训练。
 
-`scripts/evaluate_gabor_defense.py` 用 ResNet-18 / VGG-16 直接对变换后的对抗
+`scripts/explorations/evaluate_gabor_defense.py` 用 ResNet-18 / VGG-16 直接对变换后的对抗
 样本分类，输出方法 × 模型的 Top-1 表：
 
 | 方法 | 说明 |
@@ -298,11 +481,11 @@ hist = orientation_histogram(codes, bank, grid=4)          # [N, S, G, G, O]
 | λ={16,24} / λ={12,16,24} 引导滤波 | 各尺度分别滤波后取平均 |
 
 ```powershell
-python scripts/evaluate_gabor_defense.py --attack cw --epsilon 4
-python scripts/evaluate_gabor_defense.py --attack cw --epsilon 4 --include-clean
-python scripts/evaluate_gabor_defense.py --guide-radius 3 --attack cw --epsilon 4 --include-clean
-python scripts/evaluate_gabor_defense.py --limit 600 --balance-classes --no-save
-python scripts/evaluate_gabor_defense.py --attack pgd --epsilon 4 --model resnet18
+python scripts/explorations/evaluate_gabor_defense.py --attack cw --epsilon 4
+python scripts/explorations/evaluate_gabor_defense.py --attack cw --epsilon 4 --include-clean
+python scripts/explorations/evaluate_gabor_defense.py --guide-radius 3 --attack cw --epsilon 4 --include-clean
+python scripts/explorations/evaluate_gabor_defense.py --limit 600 --balance-classes --no-save
+python scripts/explorations/evaluate_gabor_defense.py --attack pgd --epsilon 4 --model resnet18
 ```
 
 参数选择要点：
@@ -364,7 +547,7 @@ q = torch.stack([guided_filter(views[:, i:i+1], images, 1, 1e-5)
 
 ## Gabor 处理前后的深度特征与距离
 
-`scripts/analyze_gabor_feature_distances.py` 在分类层之前提取四个分支的嵌入，
+`scripts/explorations/analyze_gabor_feature_distances.py` 在分类层之前提取四个分支的嵌入，
 并逐图配对计算距离。Gabor 处理复用上一节的引导滤波变换：默认 λ=16 的
 Gabor 视图作引导图，窗口 r=1、eps=1e-5；对干净样本和对抗样本分别处理，
 不做迭代优化。可用 `--gabor-method` 切换 λ=24 / {16,24} / {12,16,24}，
@@ -388,10 +571,10 @@ Gabor 视图作引导图，窗口 r=1、eps=1e-5；对干净样本和对抗样�
 | D5 | `d(z_gc, z_ga)` | Gabor 深度锚点的对抗稳定性 |
 
 ```powershell
-python scripts/analyze_gabor_feature_distances.py --limit 600 --balance-classes
-python scripts/analyze_gabor_feature_distances.py --attack cw --epsilon 4
-python scripts/analyze_gabor_feature_distances.py --gabor-method guided-12-16-24 --guide-radius 3
-python scripts/analyze_gabor_feature_distances.py --save-features
+python scripts/explorations/analyze_gabor_feature_distances.py --limit 600 --balance-classes
+python scripts/explorations/analyze_gabor_feature_distances.py --attack cw --epsilon 4
+python scripts/explorations/analyze_gabor_feature_distances.py --gabor-method guided-12-16-24 --guide-radius 3
+python scripts/explorations/analyze_gabor_feature_distances.py --save-features
 ```
 
 `--limit 600 --balance-classes` 每类取 1 张、覆盖全部 600 类，是跑全部攻击
@@ -417,6 +600,10 @@ python scripts/analyze_gabor_feature_distances.py --save-features
   VGG-16 约 0.046。
 
 ## 测试时对比式矫正
+
+> 当前分支未保留 `scripts/run_contrastive_correction.py`；以下为当时的
+> 方法定义与结果记录，代码可在 `backup-before-reset` 分支查看。该方法是
+> 当前身份锚点修正之前的迭代版本。
 
 `scripts/run_contrastive_correction.py` 固定模型与两个锚点，只更新输入图像：
 
@@ -464,6 +651,9 @@ Gabor λ=16 / 6 方向 / 引导滤波 r=1 / eps=1e-5、λ=0.5、η=1/255、
   攻击上带来大幅恢复。
 
 ## 特征一致性检测（Gabor 同空间锚点）
+
+> 当前分支未保留 `scripts/evaluate_consistency_detection.py`；以下为当时的
+> 检测器定义与结果记录，代码可在 `backup-before-reset` 分支查看。
 
 `scripts/evaluate_consistency_detection.py` 把“原始输入特征”和“Gabor 引导
 分支的稳定身份锚点”之间的余弦距离当作检测分数：
@@ -573,7 +763,7 @@ score = 1 - (F.normalize(z_o, dim=1) * F.normalize(z_g, dim=1)).sum(1)
 
 ## 频谱梯度图（SGM）
 
-`defense/spectral.py` 与 `scripts/analyze_spectral_gradient.py` 借鉴 CSR 的
+`defense/spectral.py` 与 `scripts/explorations/analyze_spectral_gradient.py` 借鉴 CSR 的
 SGM，统计分类损失对傅里叶幅度谱的敏感度：
 
 ```text
@@ -595,13 +785,13 @@ S(u, v) = E_{(x, y)} |∂L(f(x), y) / ∂|F(x)_{u,v}||
 使用真实身份标签。
 
 ```powershell
-python scripts/analyze_spectral_gradient.py                    # 两个模型，全部攻击与预算
-python scripts/analyze_spectral_gradient.py --limit 1200 --balance-classes
-python scripts/analyze_spectral_gradient.py --model resnet18 --epsilon 4
-python scripts/analyze_spectral_gradient.py --attack pgd --attack cw
-python scripts/analyze_spectral_gradient.py --correct-only
-python scripts/analyze_spectral_gradient.py --include-dc --band-edges 0.25 0.5
-python scripts/analyze_spectral_gradient.py --no-attacks --no-save
+python scripts/explorations/analyze_spectral_gradient.py                    # 两个模型，全部攻击与预算
+python scripts/explorations/analyze_spectral_gradient.py --limit 1200 --balance-classes
+python scripts/explorations/analyze_spectral_gradient.py --model resnet18 --epsilon 4
+python scripts/explorations/analyze_spectral_gradient.py --attack pgd --attack cw
+python scripts/explorations/analyze_spectral_gradient.py --correct-only
+python scripts/explorations/analyze_spectral_gradient.py --include-dc --band-edges 0.25 0.5
+python scripts/explorations/analyze_spectral_gradient.py --no-attacks --no-save
 ```
 
 频带口径：
@@ -723,9 +913,9 @@ logits, labels = collect_logits(model, dataset, 'cuda')  # 对抗评估可直接
 从项目根目录运行以下命令。默认使用已训练的 ResNet18、session2 全部编号、四种已保存的 L∞ 攻击、两个预算及连续均匀噪声对照。
 
 ```powershell
-python scripts/analyze_paired.py --limit 8
-python scripts/analyze_paired.py --config configs/paired_analysis.yaml
-python scripts/analyze_paired.py --device cpu --batch-size 2 --attack pgd cw --eps 1 --no-noise
+python scripts/explorations/analyze_paired.py --limit 8
+python scripts/explorations/analyze_paired.py --config configs/paired_analysis.yaml
+python scripts/explorations/analyze_paired.py --device cpu --batch-size 2 --attack pgd cw --eps 1 --no-noise
 ```
 
 每次运行创建独立的 `results/paired_analysis/<时间>/`。从《实验报告.md》查看结果，按 `sample_id` 回查样本 CSV，并在 `pairing_report.csv` 找到原图路径。各分数按单张图统计。特征列中的 `_gap` 表示先对两个空间维度取均值。汇总表中准确率、ASR 和频带占比均用 0–1 表示。径向曲线表示每个环带占总能量的份额，包含各环带的面积差异。噪声使用相同的 L∞ 上限，实际 L2 可与攻击条件不同。
@@ -733,7 +923,7 @@ python scripts/analyze_paired.py --device cpu --batch-size 2 --attack pgd cw --e
 | 文件 | 职责 |
 | --- | --- |
 | `configs/paired_analysis.yaml` | 模型、登记表、攻击列表、预算、随机种子、设备、批量与输出位置 |
-| `scripts/analyze_paired.py` | 读取配置、核对清单、加载模型、运行自检，按批复用干净图的统计与特征 |
+| `scripts/explorations/analyze_paired.py` | 读取配置、核对清单、加载模型、运行自检，按批复用干净图的统计与特征 |
 | `models/stage_adapter.py` | 登记架构节点，使用项目归一化，输出带类型、顺序、维度的特征字典 |
 | `evaluations/paired_images.py` | 在灰度像素上计算梯度、结构张量、局部纹理、SSIM、残差谱等指标 |
 | `evaluations/paired_features.py` | 按特征类型比较原始响应、池化表达、身份向量和分类输出 |
