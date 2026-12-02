@@ -47,6 +47,15 @@ class EmbeddingExtractor:
             raise RuntimeError('没有捕获到嵌入特征，请检查模型前向路径')
         return self._captured
 
+    @torch.no_grad()
+    def logits_and_embeddings(self, images):
+        """前向一次同时返回 (logits, 嵌入特征)，避免为分类和距离各跑一遍。"""
+        self._captured = None
+        logits = self.model(images)
+        if self._captured is None:
+            raise RuntimeError('没有捕获到嵌入特征，请检查模型前向路径')
+        return logits, self._captured
+
     def close(self):
         if self._handle is not None:
             self._handle.remove()

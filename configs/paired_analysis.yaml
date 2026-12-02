@@ -1,0 +1,10 @@
+model: resnet18
+registry: configs/default.yaml
+session: 2
+attacks: [pgd, apgd, bim, cw]
+eps: [1, 4]
+noise: true
+seed: 42
+batch_size: 16
+device: auto
+output: results/paired_analysis

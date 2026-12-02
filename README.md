@@ -278,6 +278,430 @@ hist = orientation_histogram(codes, bank, grid=4)          # [N, S, G, G, O]
 对应偶/奇对称滤波器）。`make_gabor_bank` 默认把掩膜放在 CPU，传入
 `device='cuda'` 可整组放到 GPU。
 
+## Gabor 引导结构保持变换的识别率验证
+
+`defense/guided.py` 把 Gabor 视图与 He 等人的引导滤波组合起来：以对抗图像在
+尺度 λ 的 Gabor 视图 `I` 作引导图，对它做一次边缘保持的局部线性平滑
+`q = a·I + b`。输出 `q` 在局部窗口内跟随稳定尺度（λ≥16）的 Gabor 结构，
+同时用窗口内均值代替逐像素值，从而平均掉细粒度对抗扰动。多尺度版把每个 λ
+分别滤波后取平均。整个过程是确定性的，不做任何迭代优化或对抗训练。
+
+`scripts/evaluate_gabor_defense.py` 用 ResNet-18 / VGG-16 直接对变换后的对抗
+样本分类，输出方法 × 模型的 Top-1 表：
+
+| 方法 | 说明 |
+| --- | --- |
+| 无防御 | 对抗样本原样送入 |
+| 高斯滤波 | 频域高斯低通，默认半径按方窗空间标准差匹配 |
+| 普通低通滤波 | 默认同窗口方窗均值；`--ordinary-mode ideal/butterworth` 可切换频域低通 |
+| λ=16 / λ=24 引导滤波 | 单尺度 Gabor 视图作引导 |
+| λ={16,24} / λ={12,16,24} 引导滤波 | 各尺度分别滤波后取平均 |
+
+```powershell
+python scripts/evaluate_gabor_defense.py --attack cw --epsilon 4
+python scripts/evaluate_gabor_defense.py --attack cw --epsilon 4 --include-clean
+python scripts/evaluate_gabor_defense.py --guide-radius 3 --attack cw --epsilon 4 --include-clean
+python scripts/evaluate_gabor_defense.py --limit 600 --balance-classes --no-save
+python scripts/evaluate_gabor_defense.py --attack pgd --epsilon 4 --model resnet18
+```
+
+参数选择要点：
+
+- 引导滤波默认 `r=1`（3×3）、`eps=1e-5`。这是“结构保持”的最小窗口：
+  600 张平衡子集上 ResNet-18 干净 Top-1 仍有约 97.5%、VGG-16 约 80%。
+  VGG-16 对平滑极敏感（r=2 干净约 47%，r=3 约 16%），如果默认窗口更大，
+  表格里的低识别率会主要反映干净身份被破坏，而不是防御效果。
+- 普通低通默认用**同半径的方窗均值**。引导滤波在斜率为 0 时正是均值滤波，
+  因此这一行是“去掉 Gabor 引导、只保留局部平均”的严格对照：如果引导滤波
+  与它持平，就说明 Gabor 视图本身没有带来额外收益。
+- 高斯低通半径默认按方窗空间标准差匹配：`r_freq = 224/(2π·sqrt(r(r+1)/3))`，
+  `r=1` 时约 44 频点；也可用 `--lpf-radius` 或 `--lpf-wavelength` 指定。
+- 所有 λ 共用同一窗口半径，改变 λ 只改变引导图尺度，不改变平滑强度。
+- `--include-clean` 会把同样的变换作用在干净样本上，报告变换的干净识别率
+  上限。对抗识别率应当与这个上限对照解读。
+
+在当前数据上的观察（session2 全量 6000 张，CW ε=4/255）：
+
+- `r=1`：ResNet-18 的普通低通 / λ=16 引导 Top-1 为 96.40% / 96.03%，
+  VGG-16 为 67.68% / 67.60%；同窗口引导与方窗均值几乎持平，说明窗口很小
+  时 Gabor 引导本身没有额外收益。干净 Top-1 保持 97.82% / 97.93%
+  （ResNet-18）和 81.00% / 80.60%（VGG-16）。
+- `r=3`：λ=16 引导升到 79.45%（ResNet-18）/ 22.30%（VGG-16），同窗口
+  方窗均值为 75.67% / 16.38%，Gabor 引导确实带来约 4–6 个百分点；但
+  干净 Top-1 同时降到 81.70% / 24.00%，VGG-16 已基本不可用。这部分收益
+  是在低得多的干净上限内取得的，也说明“Gabor Rank-1 高”不能直接换算成
+  原模型 Top-1 高。
+
+结果写入 `results/gabor_defense/`：
+
+- `session<批次>_<时间>_results.csv`：一行一个「攻击运行 × 模型 × 方法」，
+  含 Top-1/Top-5、同手掌 10 图融合识别率和方法参数；
+- `session<批次>_<时间>_table.csv`：按攻击运行汇总的宽表，每个模型一列
+  Top-1 ACC，和终端打印的表格一致；
+- `session<批次>_<时间>_run_info.json`：Gabor、引导滤波、低通参数与运行信息。
+
+Top-1 的分母是全部对抗样本（与 `outputs/adv` 的 `adv_top1_pct` 口径一致）。
+每个模型使用 `outputs/adv/<攻击>/<模型>/` 下由该模型自身生成的对抗样本，
+表格不是跨模型迁移攻击的结果。脚本默认评估 `--attack` 指定的全部预算；
+CW 目录下的 `c1_kappa0`（CW-L2）会作为单独一次运行纳入。
+
+在代码中也可以直接调用：
+
+```python
+import torch
+
+from defense.gabor import make_gabor_bank
+from defense.guided import gabor_views, guided_filter
+
+bank = make_gabor_bank(224, 224, wavelengths=[12, 16, 24], orientations=6)
+views = gabor_views(images, bank, pool='energy')   # [N, S, H, W]，逐图归一化
+q = guided_filter(views[:, 1:2], images, radius=1, eps=1e-5)
+
+# 多尺度：各尺度滤波后取平均
+q = torch.stack([guided_filter(views[:, i:i+1], images, 1, 1e-5)
+                 for i in (0, 1, 2)]).mean(0)
+```
+
+## Gabor 处理前后的深度特征与距离
+
+`scripts/analyze_gabor_feature_distances.py` 在分类层之前提取四个分支的嵌入，
+并逐图配对计算距离。Gabor 处理复用上一节的引导滤波变换：默认 λ=16 的
+Gabor 视图作引导图，窗口 r=1、eps=1e-5；对干净样本和对抗样本分别处理，
+不做迭代优化。可用 `--gabor-method` 切换 λ=24 / {16,24} / {12,16,24}，
+`--guide-radius` 调节平滑强度。
+
+| 分支 | 输入 | 深度特征 | Top-1 ACC |
+| --- | --- | --- | --- |
+| A | 干净样本 | `z_c` | `ACC_c` |
+| B | 对抗样本 | `z_a` | `ACC_a` |
+| C | Gabor 处理后的干净样本 | `z_gc` | `ACC_gc` |
+| D | Gabor 处理后的对抗样本 | `z_ga` | `ACC_ga` |
+
+五组逐图配对的余弦距离（同时输出欧氏距离）：
+
+| 指标 | 距离 | 验证目的 |
+| --- | --- | --- |
+| D1 | `d(z_c, z_a)` | 对抗攻击造成的深度特征偏移 |
+| D2 | `d(z_c, z_gc)` | Gabor 对干净身份特征的影响 |
+| D3 | `d(z_a, z_ga)` | Gabor 对对抗特征的影响 |
+| D4 | `d(z_c, z_ga)` | 稳定深度锚点与真实干净特征的距离 |
+| D5 | `d(z_gc, z_ga)` | Gabor 深度锚点的对抗稳定性 |
+
+```powershell
+python scripts/analyze_gabor_feature_distances.py --limit 600 --balance-classes
+python scripts/analyze_gabor_feature_distances.py --attack cw --epsilon 4
+python scripts/analyze_gabor_feature_distances.py --gabor-method guided-12-16-24 --guide-radius 3
+python scripts/analyze_gabor_feature_distances.py --save-features
+```
+
+`--limit 600 --balance-classes` 每类取 1 张、覆盖全部 600 类，是跑全部攻击
+时的默认抽样方式；`--save-features` 额外保存四个分支的 `.npz` 嵌入。
+
+结果写入 `results/gabor_features/`：
+
+- `session<批次>_<时间>_branches.csv`：一行一个「攻击运行 × 模型 × 分支」；
+- `session<批次>_<时间>_distances.csv`：一行一个「攻击运行 × 模型 × 距离」，
+  含余弦/欧氏距离的均值、标准差、中位数与 5%/95% 分位；
+- `_branch_table.csv` / `_distance_table.csv`：按攻击运行汇总的宽表；
+- `_run_info.json`：Gabor、引导滤波、分支和距离定义；
+- `features/...`：仅在 `--save-features` 时写出。
+
+600 类平衡子集（每类 1 张）上的观察：
+
+- CW ε=1/4：Gabor 锚点稳定（D5≈0.008/0.023（ResNet-18）、0.007/0.025
+  （VGG-16）），处理后对抗特征回到干净特征附近（D4≈0.028/0.029、0.052/0.068），
+  分支 D Top-1 为 95.50/94.17（ResNet-18）、73.00/66.67（VGG-16）。
+- PGD/BIM/APGD：D4、D5 约 0.1–0.4，分支 D Top-1 接近 0，Gabor 处理不能
+  恢复这些攻击的深度特征。
+- D2 只取决于模型和 Gabor 处理，与攻击无关，ResNet-18 约 0.021、
+  VGG-16 约 0.046。
+
+## 测试时对比式矫正
+
+`scripts/run_contrastive_correction.py` 固定模型与两个锚点，只更新输入图像：
+
+```text
+z_t = φ(x_t),  φ(x) = F_θ(x) / ||F_θ(x)||₂
+z⁺  = φ(T_G(x₀))          Gabor 引导滤波后的正锚点
+z⁻  = φ(x₀)               原始对抗样本的负锚点
+L   = (1 - cos(z_t, z⁺)) - λ (1 - cos(z_t, z⁻))
+x_{t+1} = Π_{B∞(x₀, ε_rec) ∩ [0,1]} (x_t - η · sign(∇_{x_t} L))
+```
+
+模型参数冻结，正负锚点在迭代前算好并固定；损失不使用真实标签或干净样本，
+只在 `[0,1]` 像素空间更新，ImageNet 归一化在模型前向内部完成。表格中的
+`cos(z_c, z_t)` 只用干净特征做诊断，不参与损失或梯度。
+
+```powershell
+python scripts/run_contrastive_correction.py
+python scripts/run_contrastive_correction.py --attack pgd --epsilon 4
+python scripts/run_contrastive_correction.py --classes 20 --steps 5 --no-save
+python scripts/run_contrastive_correction.py --per-image
+```
+
+第一版默认参数：ResNet-18、session2 前 100 类（每类 10 张，共 1000 张）、
+Gabor λ=16 / 6 方向 / 引导滤波 r=1 / eps=1e-5、λ=0.5、η=1/255、
+ε_rec=4/255、迭代 10 次，记录节点 0/1/3/5/10。默认对 `outputs/adv` 中
+全部攻击与预算各跑一次，可用 `--attack`、`--epsilon` 限定。
+
+结果写入 `results/contrastive_correction/`：
+
+- `session<批次>_<时间>_iterations.csv`：一行一个「攻击运行 × 模型 × 记录节点」，
+  含 Top-1/Top-5/10 图融合识别率、与正/负/干净特征的余弦、L∞/L2 与损失；
+- `_iteration_table.csv`：按攻击运行汇总的 Top-1 宽表；
+- `_per_image.csv`：逐图明细（`--per-image`）；
+- `_run_info.json`：Gabor、损失与优化参数。
+
+100 类 × 全部攻击（ResNet-18）的观察：
+
+- ε=1/255 的 PGD/BIM/APGD：Top-1 在节点 3 达到 62.7% / 55.2% / 61.4%，
+  与干净特征的余弦从 0.69 / 0.72 / 0.64 升到约 0.89；
+- CW ε=1/4：从 16.1% / 0.4% 恢复到约 91% / 90%，节点 1 就已基本恢复；
+- ε=4/255 的 PGD/BIM/APGD 恢复有限（约 0–1.8%），CW-L2 在节点 1 到
+  44.4% 后回落；
+- Gabor 正锚点自身的 Top-1 在 PGD/BIM/APGD 下只有 0–3.0%，远低于干净
+  97.2%，说明正锚点并不总在正确身份区域；但负锚点排斥仍能在 ε=1 的
+  攻击上带来大幅恢复。
+
+## 特征一致性检测（Gabor 同空间锚点）
+
+`scripts/evaluate_consistency_detection.py` 把“原始输入特征”和“Gabor 引导
+分支的稳定身份锚点”之间的余弦距离当作检测分数：
+
+```text
+z_o(x) = f(x)                 原始输入的深度特征
+z_g(x) = f(T_G(x))            Gabor 引导滤波后的同空间锚点
+S_det(x) = 1 - cos(z_o(x), z_g(x))
+```
+
+这里 `f` 是冻结模型分类层之前的嵌入，`T_G` 是 `defense.guided` 的 Gabor
+引导结构保持变换。`z_g` 不是传统 Gabor 纹理描述符：传统方向码与 CNN
+embedding 不在同一空间，直接算余弦没有意义；脚本把 Gabor 处理后的图像
+再次送入同一个模型，得到与 `z_o` 同维、同语义的嵌入。检测器对每个输入
+独立计算分数，不需要标签、干净参考库或攻击信息，只需额外一次前向和一次
+Gabor 变换。
+
+为了区分“Gabor 引导本身”和“任何平滑都会让特征偏移”，脚本同时评估三种
+锚点（`--anchor` 可重复选择，默认全部）：
+
+| 锚点 | 变换 | 作用 |
+| --- | --- | --- |
+| `guided` | Gabor 引导滤波（默认 λ=16，r=1，eps=1e-5） | 待检验的 Gabor 同空间锚点 |
+| `box` | 同窗口方窗均值滤波 | 去掉 Gabor 引导的严格对照 |
+| `gaussian` | 等效带宽的频域高斯低通 | 另一种普通低通对照 |
+
+```powershell
+python scripts/evaluate_consistency_detection.py
+python scripts/evaluate_consistency_detection.py --limit 600 --balance-classes
+python scripts/evaluate_consistency_detection.py --attack cw --epsilon 4
+python scripts/evaluate_consistency_detection.py --anchor guided --no-save
+python scripts/evaluate_consistency_detection.py --per-image
+```
+
+评估把干净样本作为负类、对抗样本作为正类。阈值只由干净样本分数的分位数
+校准，不使用对抗样本调参：
+
+```text
+threshold_α = quantile(S_clean, 1 - α),  α = 1%, 5%, 10%
+TPR_α = P(S_adv > threshold_α),  FPR_α = P(S_clean > threshold_α)
+```
+
+`AUC` 以全部干净样本为负类、攻击成功样本为正类；`auc_all` 的正类包含
+全部对抗样本（含失败攻击）。`TPR@5` 默认只统计攻击成功样本，CSV 中的
+`tpr_all_5` 给出包含失败攻击的口径。
+`--limit 600 --balance-classes` 每类取 1 张、覆盖全部 600 类，适合快速
+横向比较；默认使用 session2 全部 6000 张，1% FPR 的分位数更稳定。
+
+结果写入 `results/consistency_detection/`：
+
+- `session<批次>_<时间>_detection.csv`：一行一个「模型 × 锚点 × 攻击运行」，
+  含干净/对抗分数统计、AUC、TPR/FPR、阈值和 Cohen's d；
+- `_calibration.csv`：干净样本上的分数基线与锚点 Top-1；
+- `_detection_table.csv`：按攻击运行汇总的宽表；
+- `_per_image.csv`：逐图分数、原始/锚点预测与攻击成功标记（`--per-image`）；
+- `_run_info.json`：检测器定义、Gabor/引导滤波参数和阈值口径；
+- `_summary.png/.pdf`：AUC 与 TPR@5% 随攻击运行变化的汇总图；
+- `_scores.png/.pdf`：guided 锚点下干净与各攻击运行的 P5–P95 分数区间。
+
+session2 全量 6000 张（600 类）上的观察：
+
+- ResNet-18 的分数分离明显：干净 `S_det` 均值 0.0207（P95 0.0352），
+  PGD/BIM/APGD ε=4 的 AUC 为 0.988–1.000、TPR@5 为 0.948–0.999，
+  CW ε=4 的 AUC≈1.000、TPR@5=1.000；最难的是 CW ε=1
+  （AUC 0.943、TPR@5 0.70）和 CW-L2（AUC 0.982、TPR@5 0.90）。
+  CW ε=1 的扰动只有 1/255，且 Gabor 分支仍能保持身份（锚点 Top-1 96.1%），
+  原始特征本身偏移不大。
+- VGG-16 在 CW ε=4（AUC 0.932）、ε=1 各攻击和 CW-L2（AUC 0.70–0.97）
+  上可用；但 PGD/BIM/APGD ε=4 的 AUC 为 0.57/0.32/0.39，其中 BIM、APGD
+  明显低于 0.5，即攻击后 `z_o` 与 `z_g` 的余弦距离比干净样本还小。
+  对应的锚点 Top-1 仅 0.15–0.20%，说明 Gabor 分支没有把强攻击特征
+  拉回身份区域，两个嵌入都落在退化的特征方向附近，单侧一致性分数
+  失去判别力。
+- 对照锚点：同窗口方窗均值（`box`）在几乎所有攻击运行上不差于甚至略高于
+  Gabor 引导（例如 ResNet-18 CW ε=1 的 AUC 0.956 vs 0.943，
+  VGG-16 APGD ε=4 的 0.432 vs 0.393），高斯低通明显更差（VGG-16
+  强攻击 AUC 最低 0.167）。因此在 r=1 的结构保持设置下，检测信号
+  主要来自“局部平滑后特征是否移动”，Gabor 视图本身没有带来额外收益。
+- 跨全部运行的均值：ResNet-18 的 AUC 为 0.990（guided）/0.994（box）/
+  0.932（gaussian），VGG-16 为 0.695/0.716/0.580；最差运行的 AUC
+  分别为 0.943/0.956/0.800 和 0.322/0.356/0.167。
+- 600 类子集的逐图分析显示，同一攻击内成功样本的分数通常高于失败样本
+  （ResNet-18 的 AUC(success vs fail) 约 0.56–0.95），说明分数跟随
+  “攻击是否改变身份特征”，而不是单纯跟随扰动幅度。
+- VGG-16 的 r=3 敏感性检查（600 类子集，`results/consistency_detection_sensitivity/`）：
+  干净分数均值升到 0.278（P95 0.450），锚点干净 Top-1 降到 22.5%；
+  PGD/BIM/APGD ε=4 的 AUC 回到 0.62–0.72，但 CW ε=4 降到 0.34，
+  且 5% FPR 下 TPR 只有 0.12–0.20。加大平滑窗口不是稳定的修复方案。
+
+在代码中可直接复用同空间锚点：
+
+```python
+import torch.nn.functional as F
+
+from defense.gabor import make_gabor_bank
+from defense.guided import gabor_guided_transform
+from defense.features import EmbeddingExtractor
+from utils.features import normalize_images
+
+bank = make_gabor_bank(224, 224, wavelengths=[12, 16, 24], orientations=6)
+with EmbeddingExtractor(model) as extractor:
+    z_o = extractor(normalize_images(images))                # [N, D]
+    anchor = gabor_guided_transform(images, bank, (16,), radius=1, eps=1e-5)
+    z_g = extractor(normalize_images(anchor))                # [N, D]
+score = 1 - (F.normalize(z_o, dim=1) * F.normalize(z_g, dim=1)).sum(1)
+```
+
+## 频谱梯度图（SGM）
+
+`defense/spectral.py` 与 `scripts/analyze_spectral_gradient.py` 借鉴 CSR 的
+SGM，统计分类损失对傅里叶幅度谱的敏感度：
+
+```text
+S(u, v) = E_{(x, y)} |∂L(f(x), y) / ∂|F(x)_{u,v}||
+```
+
+其中 f 为 ResNet-18 / VGG-16，y 为掌纹身份标签，L 为交叉熵，F 为二维
+傅里叶变换。实现不直接对 `|F(x)|` 建图反传，而是用链式法则从输入梯度
+`g = ∂L/∂x` 得到
+
+```text
+∂L/∂|F_k| = Re(conj(DFT(g)_k) · e^{i∠DFT(x)_k})
+```
+
+即固定相位、只改变该频点幅度的偏导；DFT 使用 `norm='ortho'`。这与把幅度
+当作独立变量、经 IDFT 重建后 autograd 的结果完全一致（float64 合成数据
+有限差分误差约 1e-9）。图像取 `[0, 1]` 灰度像素空间（单通道），模型内部的
+三通道复制和 ImageNet 归一化由 `NormalizedModel` 完成；干净与对抗样本都
+使用真实身份标签。
+
+```powershell
+python scripts/analyze_spectral_gradient.py                    # 两个模型，全部攻击与预算
+python scripts/analyze_spectral_gradient.py --limit 1200 --balance-classes
+python scripts/analyze_spectral_gradient.py --model resnet18 --epsilon 4
+python scripts/analyze_spectral_gradient.py --attack pgd --attack cw
+python scripts/analyze_spectral_gradient.py --correct-only
+python scripts/analyze_spectral_gradient.py --include-dc --band-edges 0.25 0.5
+python scripts/analyze_spectral_gradient.py --no-attacks --no-save
+```
+
+频带口径：
+
+- 半径 r 是 fftshift 后到直流分量的距离，按 `min(H, W) / 2` 归一化；
+  224×224 图像的角点约 1.414。默认低频 `r < 1/3`、中频 `1/3 ≤ r < 2/3`、
+  高频 `r ≥ 2/3`，可用 `--band-edges` 修改。
+- 三个频带的频点数并不相等：默认划分下低频约 8.7%、中频约 26.2%、
+  高频约 65.1%。因此除了占比，CSV 还给出
+  `energy_enrichment = energy_share / area_fraction`（质量口径
+  `mass_enrichment` 同理），用于判断单位频点的敏感度，避免把“高频带
+  频点多”误读成“高频更敏感”。
+- 默认排除直流频点，避免单个频点主导频带统计；热图和径向曲线仍显示。
+- `energy_share = ΣS²(频带) / ΣS²(全部)`，
+  `mass_share = ΣS(频带) / ΣS(全部)`；都先逐图计算占比再对样本平均，
+  标准差是逐图离散度。能量在 float64 下平方和累加，避免 S 很小（约 1e-23）
+  时 float32 的 S² 下溢。
+- 极度自信的样本可能在 float32 前向中 softmax 饱和、输入梯度精确为 0，
+  此时占比无定义；这类样本不计入频带占比，CSV 的 `energy_samples` /
+  `mass_samples` 记录有效样本数。VGG-16 干净样本中有少量这种情况。
+- 默认对全部样本求期望；`--correct-only` 只保留干净预测正确的样本，
+  避免低识别率模型把“原本就分错的困难样本”混入干净分布。对抗样本读取
+  `outputs/adv/<攻击>/<模型>/<预算>/session<批次>/`；CW 目录里的
+  `c1_kappa0`（CW-L2）会作为单独条件纳入。
+
+结果写入 `results/spectral_gradient/`：
+
+- `session<批次>_<时间>_bands.csv`：一行一个「模型 × 条件 × 频带」，
+  含两种占比、富集度和有效样本数；
+- `_runs.csv`：一行一个「模型 × 条件」的样本数、损失、Top-1、平均 |S|；
+- `_radial.csv`：一行一个「模型 × 条件 × 半径分箱」；
+- `_run_info.json`：参数、频带分界和条件清单；
+- `<模型>_sgm_heatmaps.png/.pdf`：平均 SGM 热图（共享对数色标，
+  面板内标注平均 |S|）；
+- `<模型>_sgm_heatmaps_normalized.png/.pdf`：逐条件归一化（每图均值=1），
+  用于比较频率分布形状；
+- `<模型>_radial_profiles.png/.pdf`：绝对径向曲线与逐图归一化形状；
+- `<模型>_band_shares.png/.pdf`：低/中/高频能量与质量占比；
+- `maps/<时间>_session<批次>_<模型>/<条件>.npz`：每条件的平均 SGM、
+  平均能量谱和半径网格，可用 `--no-maps` 关闭。
+
+在代码中可直接调用：
+
+```python
+from attacks.base import NormalizedModel
+from defense.spectral import (band_energy_stats, frequency_radius,
+                              radial_profile, sgm_from_model)
+
+wrapped = NormalizedModel(model).to('cuda')      # 输入 [N,1,H,W]，取值 [0,1]
+sgm, logits, loss = sgm_from_model(wrapped, images, labels)   # [N,1,H,W]
+stats = band_energy_stats(sgm)                   # 逐图低/中/高频占比
+radius = frequency_radius(224, 224, device=sgm.device)
+profile, centres = radial_profile(sgm, radius, bins=64)
+```
+
+在 session2 全量 6000 张上的观察（`results/spectral_gradient/`）：
+
+- 频带面积占比：低频 8.71%、中频 26.17%、高频 65.11%。因此下表的
+  “能量占比”要结合富集度看；单位频点敏感度低/中频更高。
+- ResNet-18（干净 Top-1 98.62%）：干净样本低/中/高能量占比为
+  25.30% / 51.96% / 22.74%，富集度 2.90 / 1.99 / 0.35。中频总能量
+  最高（富集度 1.99），单位频点仍是低频最敏感（2.90）。PGD/BIM/APGD/CW 各预算
+  把高频道占比抬到 25.2–28.2%、低频道降到 20.6–24.4%，中频道基本
+  不变（49.4–52.4%）。CW ε=1 的谱形最接近干净样本（高频道 25.24%），
+  PGD/APGD ε=4 偏得最多（28.06% / 28.20%）。
+- VGG-16（干净 Top-1 86.03%）：干净样本为 39.90% / 38.23% / 21.86%，
+  低频集中度明显高于 ResNet-18（富集度 4.58 / 1.46 / 0.34）。攻击后的
+  谱移也大得多：PGD ε=4 和 APGD ε=4 的低/中/高变为
+  18.93/34.90/46.17 和 18.13/35.36/46.52；CW ε=1 最温和
+  （33.84/36.25/29.91），CW-L2 居中（30.94/38.20/30.86）。
+  即使攻击后 VGG-16 的高频富集度最高也只有 0.71（<1），说明高频总能量
+  上升主要因为它包含 65% 的频点，而不是单位频点比低/中频更敏感。
+- 攻击之间的相似性：逐图归一化径向曲线两两 Pearson 相关，ResNet-18 为
+  0.975–0.999（中位数 0.996），VGG-16 为 0.910–0.998（中位数 0.985）。
+  四类攻击后的损失敏感区域高度相似，差异主要是“向高频移动多少”，
+  而不是各自占据不同的频带；VGG-16 的差异比 ResNet-18 大。按高频道
+  占比，PGD/APGD ε=4 移动最多；按径向曲线相关，CW ε=4 与 PGD/APGD ε=4
+  都明显偏离干净，CW ε=1 最近。
+- 能量占比按有效能量样本统计；VGG-16 每个条件有 0–24 张因 softmax
+  饱和、输入梯度精确为 0 而未计入（见 `energy_samples` 列）。
+- 稳健性检查：1200 张按类平衡、只保留干净预测正确的样本（实际
+  ResNet-18 1181 张、VGG-16 1015 张），干净能量占比为
+  25.29/51.98/22.73 和 39.81/38.33/21.86，与全量结果几乎一致；
+  因此 VGG-16 的干净低频偏置不是错分样本造成的。结果在
+  `results/spectral_gradient_correct/`。
+- 注意：这些是 SGM，即损失对幅度谱的敏感度，不能直接说明扰动能量
+  集中在哪些频率；要回答攻击“利用”哪些频率，还需要对 Δx 做 FFT 单独分析。
+
+口径提醒：
+
+- SGM 是损失对频率幅度的一阶敏感度，不是扰动本身的能量谱，也不是
+  “原图与低通图的嵌入相似度”；它不能单独证明某种检测方法的有效性。
+  要回答“攻击注入了哪些频率”，还需要单独对扰动做 FFT。
+- 干净样本的交叉熵接近 0，绝对 SGM 通常比对抗样本小两个数量级；跨条件
+  应看归一化形状、频带占比和富集度，跨模型也不宜直接比较绝对幅度。
+- 对实数图像，幅度谱在共轭频点上相同，逐频点偏导各占一半；除直流/
+  Nyquist 等自共轭频点外，这不影响频带占比。
+- 固定相位的幅度偏导会保留图像内容的各向异性（例如掌纹主线/褶皱的方向），
+  热图中的十字/条纹结构同时反映数据频谱和模型敏感度，不能全部归因于攻击。
+
 ## 在代码中加载
 
 ```python
@@ -293,3 +717,30 @@ logits, labels = collect_logits(model, dataset, 'cuda')  # 对抗评估可直接
 ```
 
 对抗攻击与防御代码建议只依赖 `load_pretrained`、`make_session_dataset` 和 `collect_logits`/`summarize`，保持与训练时相同的 224×224、ImageNet 归一化和标签顺序。
+
+## 掌纹图像与逐层特征配对实验
+
+从项目根目录运行以下命令。默认使用已训练的 ResNet18、session2 全部编号、四种已保存的 L∞ 攻击、两个预算及连续均匀噪声对照。
+
+```powershell
+python scripts/analyze_paired.py --limit 8
+python scripts/analyze_paired.py --config configs/paired_analysis.yaml
+python scripts/analyze_paired.py --device cpu --batch-size 2 --attack pgd cw --eps 1 --no-noise
+```
+
+每次运行创建独立的 `results/paired_analysis/<时间>/`。从《实验报告.md》查看结果，按 `sample_id` 回查样本 CSV，并在 `pairing_report.csv` 找到原图路径。各分数按单张图统计。特征列中的 `_gap` 表示先对两个空间维度取均值。汇总表中准确率、ASR 和频带占比均用 0–1 表示。径向曲线表示每个环带占总能量的份额，包含各环带的面积差异。噪声使用相同的 L∞ 上限，实际 L2 可与攻击条件不同。
+
+| 文件 | 职责 |
+| --- | --- |
+| `configs/paired_analysis.yaml` | 模型、登记表、攻击列表、预算、随机种子、设备、批量与输出位置 |
+| `scripts/analyze_paired.py` | 读取配置、核对清单、加载模型、运行自检，按批复用干净图的统计与特征 |
+| `models/stage_adapter.py` | 登记架构节点，使用项目归一化，输出带类型、顺序、维度的特征字典 |
+| `evaluations/paired_images.py` | 在灰度像素上计算梯度、结构张量、局部纹理、SSIM、残差谱等指标 |
+| `evaluations/paired_features.py` | 按特征类型比较原始响应、池化表达、身份向量和分类输出 |
+| `utils/paired_data.py` | 按编号核对干净图、PNG 与来源元数据，检查尺寸，产生可复现噪声 |
+| `utils/paired_metrics.py` | 逐样本均值、向量距离、直方图、Top-k、置信度及真实类别间隔 |
+| `utils/paired_results.py` | CSV/JSON 写入、描述统计与条件内 Pearson、Spearman 相关 |
+| `utils/paired_plots.py` | 中文样本图、箱线图、层级曲线、柱状图、相关性热图和频谱 |
+| `evaluations/paired_report.py` | 数值验收、单图候选指标分布比较与中文研究报告 |
+
+扩展到 VGG16 时，在 `STAGES` 登记实际网络的块输出、分类头前的身份向量及 logits，并将配置中的 `model` 设为已登记的模型名。适配器读取 `map`、`embedding` 和 `logits` 三种特征类型。第一层卷积图与全局池化向量的差异可分别追踪。原有模型工厂、训练权重格式和推理接口继续使用。
