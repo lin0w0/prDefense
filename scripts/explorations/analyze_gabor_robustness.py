@@ -1,12 +1,12 @@
 """多尺度、多方向 Gabor 方向响应与抗扰动分析。
 
 在项目根目录运行：
-    python scripts/analyze_gabor_robustness.py
-    python scripts/analyze_gabor_robustness.py --limit 1200 --balance-classes
-    python scripts/analyze_gabor_robustness.py --dominance min        # CompCode 式最小响应规则
-    python scripts/analyze_gabor_robustness.py --model resnet18 --epsilon 4
-    python scripts/analyze_gabor_robustness.py --wavelengths 4 8 16 24 --orientations 8
-    python scripts/analyze_gabor_robustness.py --no-identity --no-save
+    python scripts/explorations/analyze_gabor_robustness.py
+    python scripts/explorations/analyze_gabor_robustness.py --limit 1200 --balance-classes
+    python scripts/explorations/analyze_gabor_robustness.py --dominance min        # CompCode 式最小响应规则
+    python scripts/explorations/analyze_gabor_robustness.py --model resnet18 --epsilon 4
+    python scripts/explorations/analyze_gabor_robustness.py --wavelengths 4 8 16 24 --orientations 8
+    python scripts/explorations/analyze_gabor_robustness.py --no-identity --no-save
 
 流程：
     1. 读取与评估相同文件编号的干净图像，以及 outputs/adv 下各攻击、各预算的

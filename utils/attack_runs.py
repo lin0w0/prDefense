@@ -11,6 +11,7 @@
 的评估脚本复用。历史探索脚本中保留了自己的副本，避免改动旧实验。
 """
 
+import csv
 import json
 import re
 from pathlib import Path
@@ -58,9 +59,16 @@ def make_pixel_dataset(session=2, root=None, limit=None, balance_classes=False):
 def make_adv_dataset(clean_dataset, session_dir):
     """按干净样本的文件名，从对抗样本目录读取同编号的 PNG。"""
     session_dir = Path(session_dir)
+    manifest = session_dir / 'metadata.csv'
+    recorded = None
+    if manifest.is_file():
+        with manifest.open(newline='', encoding='utf-8-sig') as file:
+            recorded = {row['filename'] for row in csv.DictReader(file)}
     samples = []
     for path, label in clean_dataset.samples:
         adv_path = session_dir / f'{path.stem}.png'
+        if recorded is not None and adv_path.name not in recorded:
+            raise ValueError(f'{adv_path.name} 未列在 {manifest} 中，请核对本次运行的样本范围')
         if not adv_path.is_file():
             raise FileNotFoundError(f'{session_dir} 缺少 {adv_path.name}')
         samples.append((adv_path, label))
@@ -95,9 +103,6 @@ def find_attack_runs(adv_root, model_name, attack, session, epsilon=None):
         selected = sorted(eps_runs, key=lambda directory: epsilon_of(directory.name))
         return [(run, run / f'session{session}') for run in selected]
 
-    if len(other_runs) > 1:
-        names = '、'.join(directory.name for directory in other_runs)
-        raise ValueError(f'{attack_dir} 有多个非 epsilon 运行（{names}），请手动清理')
     selected = sorted(eps_runs, key=lambda directory: epsilon_of(directory.name))
     selected.extend(other_runs)
     return [(run, run / f'session{session}') for run in selected]

@@ -1,12 +1,12 @@
 """统计原图与高斯低通滤波图像的嵌入余弦相似度随带宽半径 r 的变化。
 
 在项目根目录运行：
-    python scripts/analyze_lpf_similarity.py
-    python scripts/analyze_lpf_similarity.py --limit 1500 --balance-classes
-    python scripts/analyze_lpf_similarity.py --model resnet18 --limit 1200
-    python scripts/analyze_lpf_similarity.py --epsilon 1 --radii 2 8 16 32 64 112
-    python scripts/analyze_lpf_similarity.py --attack pgd --attack cw
-    python scripts/analyze_lpf_similarity.py --no-attacks
+    python scripts/explorations/analyze_lpf_similarity.py
+    python scripts/explorations/analyze_lpf_similarity.py --limit 1500 --balance-classes
+    python scripts/explorations/analyze_lpf_similarity.py --model resnet18 --limit 1200
+    python scripts/explorations/analyze_lpf_similarity.py --epsilon 1 --radii 2 8 16 32 64 112
+    python scripts/explorations/analyze_lpf_similarity.py --attack pgd --attack cw
+    python scripts/explorations/analyze_lpf_similarity.py --no-attacks
 
 流程：
     1. 在 [0, 1] 像素空间读取干净样本与已生成的对抗样本（同一批文件编号）；

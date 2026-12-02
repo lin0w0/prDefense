@@ -10,7 +10,7 @@ learn_from/CSR
 learn_from/LOTA
 
 # 数据集
-data/
+/data/resources/
 
 # 模型权重
 models/train_weights/

@@ -1,22 +1,22 @@
 """频谱梯度图（SGM）分析：损失对傅里叶幅度谱的敏感度。
 
 在项目根目录运行：
-    python scripts/analyze_spectral_gradient.py
-    python scripts/analyze_spectral_gradient.py --limit 1200 --balance-classes
-    python scripts/analyze_spectral_gradient.py --model resnet18 --epsilon 4
-    python scripts/analyze_spectral_gradient.py --attack pgd --attack cw
-    python scripts/analyze_spectral_gradient.py --correct-only
-    python scripts/analyze_spectral_gradient.py --include-dc --band-edges 0.25 0.5
-    python scripts/analyze_spectral_gradient.py --no-attacks --no-save
+    python scripts/explorations/analyze_spectral_gradient.py
+    python scripts/explorations/analyze_spectral_gradient.py --limit 1200 --balance-classes
+    python scripts/explorations/analyze_spectral_gradient.py --model resnet18 --epsilon 4
+    python scripts/explorations/analyze_spectral_gradient.py --attack pgd --attack cw
+    python scripts/explorations/analyze_spectral_gradient.py --correct-only
+    python scripts/explorations/analyze_spectral_gradient.py --include-dc --band-edges 0.25 0.5
+    python scripts/explorations/analyze_spectral_gradient.py --no-attacks --no-save
 
 定义（借鉴 CSR 的 SGM）：
 
-    S(u, v) = E_{(x, y)} |∂L(f(x), y) / ∂|F(x)_{u,v}||,
+    S(u, v) = E_{(x, y)} |dL(f(x), y) / d|F(x)_{u,v}||,
 
 其中 f 为 ResNet-18 或 VGG-16，y 为掌纹身份标签，L 为交叉熵，F 为二维
-傅里叶变换。``defense/spectral.py`` 用输入梯度 g = ∂L/∂x 的链式法则计算
+傅里叶变换。``defense/spectral.py`` 用输入梯度 g = dL/dx 的链式法则计算
 这个幅度偏导：固定相位 E = F(x)/|F(x)|，则
-∂L/∂|F_k| = Re(conj(DFT(g)_k) · E_k)。这与直接对幅度做 autograd 等价。
+dL/d|F_k| = Re(conj(DFT(g)_k) · E_k)。这与直接对幅度做 autograd 等价。
 
 流程：
     1. 在 [0, 1] 像素空间读取干净样本与 outputs/adv 下各攻击、各预算的
@@ -31,7 +31,7 @@
     * 半径为 fftshift 后到直流分量的距离，按 min(H, W) / 2 归一化；默认
       低频 <1/3、中频 1/3~2/3、高频 >2/3，可用 --band-edges 修改；
     * 默认排除直流频点，避免单个频点主导频带统计；热图和径向曲线仍显示；
-    * energy_share = 频带 ΣS² / 全部频点 ΣS²，逐图计算后对样本平均；
+    * energy_share = 频带 ΣS^2 / 全部频点 ΣS^2，逐图计算后对样本平均；
       mass_share = 频带 ΣS / 全部频点 ΣS；两个口径都会输出。
 
 输出（results/spectral_gradient/）：
@@ -564,7 +564,7 @@ def plot_heatmaps(model_name, conditions, results, output_prefix, normalized):
 
     active = [axis for axis in axes.ravel()[:len(conditions)]]
     colourbar = figure.colorbar(image, ax=active, fraction=0.025, pad=0.015)
-    colourbar.set_label('log(1 + 平均 |∂L/∂|F||)' if not normalized
+    colourbar.set_label('log(1 + 平均 |dL/d|F||)' if not normalized
                         else 'log(1 + 归一化 SGM)')
     title = f'{model_name}：平均频谱梯度图 SGM'
     if normalized:
@@ -608,7 +608,7 @@ def plot_radial(model_name, conditions, results, output_prefix):
         labels.append(condition.label)
 
     axes[0].set_xlabel('归一化半径 r / (min(H,W)/2)')
-    axes[0].set_ylabel('平均 |∂L/∂|F||（对数）')
+    axes[0].set_ylabel('平均 |dL/d|F||（对数）')
     axes[0].set_title('绝对 SGM 径向分布')
     axes[0].grid(alpha=0.3, which='both')
 
@@ -643,7 +643,7 @@ def plot_band_shares(model_name, conditions, results, band_names,
     width = 0.26
 
     for axis, metric, valid_key, title, ylabel in (
-            (axes[0], 'energy_share', 'valid_energy', '能量占比 ΣS²',
+            (axes[0], 'energy_share', 'valid_energy', '能量占比 ΣS^2',
              '频带能量占比'),
             (axes[1], 'mass_share', 'valid_mass', '质量占比 ΣS',
              '频带质量占比')):

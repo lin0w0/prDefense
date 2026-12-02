@@ -21,6 +21,7 @@ import argparse
 import csv
 import json
 import sys
+from tempfile import TemporaryDirectory
 from datetime import datetime
 from pathlib import Path
 
@@ -282,7 +283,6 @@ def run_one(model_name, model, info, attack_name, params, dataset, loader,
         writer.writeheader()
         writer.writerow(summary)
 
-    print(f'  输出目录：{save_dir}')
     return summary
 
 
@@ -348,8 +348,16 @@ def main():
         print(f"\n[{name}] {info['architecture']}，{info['num_classes']} 类，"
               f"权重 {info['weights']}")
         save_dir = output_root / args.attack / name / strength / f'session{session}'
-        summaries.append(run_one(name, model, info, args.attack, params,
-                                 dataset, loader, save_dir, device))
+        if save_dir.exists():
+            raise FileExistsError(f'运行目录已存在：{save_dir}。请通过 --output 指定新的输出根目录')
+        save_dir.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=save_dir.parent) as staging:
+            pending = Path(staging) / save_dir.name
+            summary = run_one(name, model, info, args.attack, params,
+                              dataset, loader, pending, device)
+            pending.rename(save_dir)
+        summaries.append(summary)
+        print(f'  输出目录：{save_dir}')
         del model
         if device.type == 'cuda':
             torch.cuda.empty_cache()

@@ -1,12 +1,12 @@
 """干净 / 对抗 / Gabor 处理两组样本的深度特征与五组距离。
 
 在项目根目录运行：
-    python scripts/analyze_gabor_feature_distances.py
-    python scripts/analyze_gabor_feature_distances.py --attack cw --epsilon 4
-    python scripts/analyze_gabor_feature_distances.py --limit 600 --balance-classes
-    python scripts/analyze_gabor_feature_distances.py --gabor-method guided-16-24
-    python scripts/analyze_gabor_feature_distances.py --guide-radius 3
-    python scripts/analyze_gabor_feature_distances.py --save-features
+    python scripts/explorations/analyze_gabor_feature_distances.py
+    python scripts/explorations/analyze_gabor_feature_distances.py --attack cw --epsilon 4
+    python scripts/explorations/analyze_gabor_feature_distances.py --limit 600 --balance-classes
+    python scripts/explorations/analyze_gabor_feature_distances.py --gabor-method guided-16-24
+    python scripts/explorations/analyze_gabor_feature_distances.py --guide-radius 3
+    python scripts/explorations/analyze_gabor_feature_distances.py --save-features
 
 四个分支（每个模型分别计算）：
 

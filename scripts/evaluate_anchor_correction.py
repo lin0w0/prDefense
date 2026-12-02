@@ -60,7 +60,7 @@ from utils.attack_runs import (  # noqa: E402
     find_attack_runs, make_adv_dataset, make_pixel_dataset, run_label,
 )
 
-DEFAULT_ATTACKS = ('pgd', 'bim', 'cw', 'apgd')
+DEFAULT_ATTACKS = ('pgd', 'bim', 'cw', 'cw-l2', 'apgd')
 SWEEP_ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 
@@ -385,8 +385,6 @@ def main():
         raise SystemExit('--session 必须为 1 或 2')
     if args.gallery_session not in (1, 2):
         raise SystemExit('--gallery-session 必须为 1 或 2')
-    if args.gallery_session == (args.session or 2) and args.no_clean:
-        raise SystemExit('注册集与查询集相同且跳过干净评估时没有可评估的条件')
 
     alphas = resolve_alphas(args)
     config = load_config(args.config)
@@ -444,7 +442,7 @@ def main():
     covered = len({label for _, label in clean_dataset.samples})
     print(f'查询集：{len(clean_dataset)} 张，覆盖 {covered} 类')
 
-    models = {name: load_pretrained(name, device=device)[0] for name in names}
+    models = {name: load_pretrained(name, device=device, config=config)[0] for name in names}
     rows, image_rows = [], []
 
     for name in names:

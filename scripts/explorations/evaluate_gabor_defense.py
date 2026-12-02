@@ -1,11 +1,11 @@
 """验证 Gabor 引导的结构保持变换能否恢复对抗样本的原始模型识别率。
 
 在项目根目录运行：
-    python scripts/evaluate_gabor_defense.py
-    python scripts/evaluate_gabor_defense.py --limit 600 --balance-classes
-    python scripts/evaluate_gabor_defense.py --attack cw --epsilon 4
-    python scripts/evaluate_gabor_defense.py --include-clean   # 同时检查干净样本
-    python scripts/evaluate_gabor_defense.py --model resnet18 --no-save
+    python scripts/explorations/evaluate_gabor_defense.py
+    python scripts/explorations/evaluate_gabor_defense.py --limit 600 --balance-classes
+    python scripts/explorations/evaluate_gabor_defense.py --attack cw --epsilon 4
+    python scripts/explorations/evaluate_gabor_defense.py --include-clean   # 同时检查干净样本
+    python scripts/explorations/evaluate_gabor_defense.py --model resnet18 --no-save
 
 前置实验的问题：此前的分析发现 Gabor 方向码在对抗扰动下仍有很高的身份
 检索 Rank-1，但这不代表用 Gabor 视图引导生成的图像，在原始分类模型中也能

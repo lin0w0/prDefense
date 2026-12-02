@@ -1,13 +1,13 @@
 """深度特征几何分析：干净、对抗与随机噪声掌纹样本。
 
 在项目根目录运行：
-    python scripts/analyze_feature_geometry.py
-    python scripts/analyze_feature_geometry.py --limit 1200 --balance-classes
-    python scripts/analyze_feature_geometry.py --model resnet18
-    python scripts/analyze_feature_geometry.py --epsilon 4 --attack pgd --attack cw
-    python scripts/analyze_feature_geometry.py --noise-level 1 4
-    python scripts/analyze_feature_geometry.py --noise-mode gaussian --noise-level 1
-    python scripts/analyze_feature_geometry.py --no-save
+    python scripts/explorations/analyze_feature_geometry.py
+    python scripts/explorations/analyze_feature_geometry.py --limit 1200 --balance-classes
+    python scripts/explorations/analyze_feature_geometry.py --model resnet18
+    python scripts/explorations/analyze_feature_geometry.py --epsilon 4 --attack pgd --attack cw
+    python scripts/explorations/analyze_feature_geometry.py --noise-level 1 4
+    python scripts/explorations/analyze_feature_geometry.py --noise-mode gaussian --noise-level 1
+    python scripts/explorations/analyze_feature_geometry.py --no-save
 
 流程：
     1. 读取 session2 干净样本、outputs/adv 下同编号的对抗样本，以及在线生成的

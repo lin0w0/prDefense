@@ -19,7 +19,7 @@ prDefense/
 │   ├── features.py              # 分类层前的嵌入提取
 │   ├── lowpass.py               # 频域低通
 │   └── spectral.py              # 频谱梯度图（SGM）
-├── evaluations/                 # 识别率、配对特征/图像指标
+├── evaluations/                 # 识别率与汇总指标
 ├── models/                      # 网络结构与权重加载
 ├── scripts/
 │   ├── evaluate.py              # 模型识别率复现
@@ -27,13 +27,14 @@ prDefense/
 │   ├── evaluate_anchor_correction.py   # 当前方法评估
 │   └── explorations/            # 第一阶段探索脚本（历史分析用）
 ├── tests/                       # 模块自检（unittest）
-├── utils/                       # 特征、对抗样本发现、配对分析工具
+├── utils/                       # 特征与对抗样本发现工具
 ├── requirements.txt
 └── README.md
 ```
 
-`scripts/` 只保留日常入口；第一阶段的假设检验与方向性实验统一归档在
-`scripts/explorations/`，不影响当前方法的推理路径。
+`scripts/` 只保留日常入口；论文需要的基线（Gabor 引导滤波、低通）和关键分析
+（Gabor 稳定性、特征几何、频谱）保留在 `scripts/explorations/`，不参与当前
+方法的推理路径。其余历史探索脚本已从主分支移除。
 
 ## 已训练模型
 
@@ -86,6 +87,8 @@ python scripts/generate_adv.py --attack apgd --model resnet18 --steps 30
 ```
 
 `--epsilon`、`--alpha` 的单位是 1/255（`--epsilon 4` 即 4/255），不传时读取 `configs/default.yaml` 的 `attacks` 段。结果保存在 `outputs/adv/<攻击>/<模型>/<强度>/session<批次>/`：对抗样本为 PNG（与原图同名），同目录的 `metadata.csv` 记录逐图原标签、干净/对抗预测、是否成功和 L∞ 扰动，`run_info.json` 与 `summary.csv` 记录本次参数和汇总指标。
+
+同一模型、强度和批次需要重复生成时，用 `--output` 指定新的输出根目录。锚点评估用 `--adv-root` 选择对应的输出根目录。
 
 汇总指标有两种口径，不要混用：
 
@@ -237,9 +240,11 @@ python -m unittest discover -s tests -v
 
 ## 探索性实验与历史分析
 
-> 以下各节记录第一阶段的方向性探索，脚本已归档到 `scripts/explorations/`。
-> 其中位平面噪声、测试时对比式矫正、特征一致性检测三节的脚本未包含在当前
-> 分支（`backup-before-reset` 分支仍可查），这里保留当时的实验记录供参考。
+> 以下各节保留论文需要的基线与关键分析：低通嵌入相似度、深度特征几何、
+> Gabor 方向稳定性、Gabor 引导滤波、Gabor 特征距离和频谱梯度。对应脚本在
+> `scripts/explorations/`。其余方向性探索已从主分支移除；位平面噪声、测试时
+> 对比式矫正、特征一致性检测的脚本未包含在当前分支（`backup-before-reset`
+> 分支仍可查），这里只保留当时的实验记录。
 
 ## 低通嵌入相似度
 
@@ -910,27 +915,6 @@ logits, labels = collect_logits(model, dataset, 'cuda')  # 对抗评估可直接
 
 ## 掌纹图像与逐层特征配对实验
 
-从项目根目录运行以下命令。默认使用已训练的 ResNet18、session2 全部编号、四种已保存的 L∞ 攻击、两个预算及连续均匀噪声对照。
-
-```powershell
-python scripts/explorations/analyze_paired.py --limit 8
-python scripts/explorations/analyze_paired.py --config configs/paired_analysis.yaml
-python scripts/explorations/analyze_paired.py --device cpu --batch-size 2 --attack pgd cw --eps 1 --no-noise
-```
-
-每次运行创建独立的 `results/paired_analysis/<时间>/`。从《实验报告.md》查看结果，按 `sample_id` 回查样本 CSV，并在 `pairing_report.csv` 找到原图路径。各分数按单张图统计。特征列中的 `_gap` 表示先对两个空间维度取均值。汇总表中准确率、ASR 和频带占比均用 0–1 表示。径向曲线表示每个环带占总能量的份额，包含各环带的面积差异。噪声使用相同的 L∞ 上限，实际 L2 可与攻击条件不同。
-
-| 文件 | 职责 |
-| --- | --- |
-| `configs/paired_analysis.yaml` | 模型、登记表、攻击列表、预算、随机种子、设备、批量与输出位置 |
-| `scripts/explorations/analyze_paired.py` | 读取配置、核对清单、加载模型、运行自检，按批复用干净图的统计与特征 |
-| `models/stage_adapter.py` | 登记架构节点，使用项目归一化，输出带类型、顺序、维度的特征字典 |
-| `evaluations/paired_images.py` | 在灰度像素上计算梯度、结构张量、局部纹理、SSIM、残差谱等指标 |
-| `evaluations/paired_features.py` | 按特征类型比较原始响应、池化表达、身份向量和分类输出 |
-| `utils/paired_data.py` | 按编号核对干净图、PNG 与来源元数据，检查尺寸，产生可复现噪声 |
-| `utils/paired_metrics.py` | 逐样本均值、向量距离、直方图、Top-k、置信度及真实类别间隔 |
-| `utils/paired_results.py` | CSV/JSON 写入、描述统计与条件内 Pearson、Spearman 相关 |
-| `utils/paired_plots.py` | 中文样本图、箱线图、层级曲线、柱状图、相关性热图和频谱 |
-| `evaluations/paired_report.py` | 数值验收、单图候选指标分布比较与中文研究报告 |
-
-扩展到 VGG16 时，在 `STAGES` 登记实际网络的块输出、分类头前的身份向量及 logits，并将配置中的 `model` 设为已登记的模型名。适配器读取 `map`、`embedding` 和 `logits` 三种特征类型。第一层卷积图与全局池化向量的差异可分别追踪。原有模型工厂、训练权重格式和推理接口继续使用。
+> 该实验及其配套的 `analyze_paired.py`、`models/stage_adapter.py`、
+> `evaluations/paired_*`、`utils/paired_*` 已从主分支移除，仅保留在
+> `backup-before-reset` 分支和本地 `results/paired_analysis/` 记录中。
