@@ -13,7 +13,8 @@ python scripts/explorations/analyze_gabor_robustness.py --help
 
 | 主题 | 脚本 | 作用 |
 | --- | --- | --- |
-| Gabor 方向码稳定性与身份检索 | `analyze_gabor_robustness.py` | 多尺度方向码在攻击下的保留率、Rank-1 |
+| CompCode 判决规则对照 | `compare_compcode_rules.py` | 幅值最大/最小 vs 实部最小的身份检索 Rank-1 |
+| Gabor 方向码稳定性与身份检索 | `analyze_gabor_robustness.py` | 多尺度方向码在攻击下的保留率、Rank-1；支持 `max` / `min` / `real_min` |
 | Gabor 引导滤波基线 | `evaluate_gabor_defense.py` | 与低通/高斯滤波对比识别率 |
 | Gabor 处理前后的深度特征距离 | `analyze_gabor_feature_distances.py` | D1–D5 配对距离 |
 | 深度特征几何 | `analyze_feature_geometry.py` | 类内/类间距离、局部 PCA 残差、PCA/t-SNE |

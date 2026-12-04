@@ -9,10 +9,9 @@
 --------
 ``orientation`` 指 Gabor 滤波器的**载波方向**（正弦调制的传播方向，单位
 度，周期 180°）。滤波器对沿该方向变化的条纹响应最强，因此对一条方向为
-θ+90° 的纹线，载波方向为 θ 的滤波器会给出强响应。竞争编码取响应**最小**
-的滤波器（CompCode 式最小响应规则）时，被选中的载波方向恰好等于纹线方向；取
-响应最强时，被选中的载波方向是纹线法向。两种语义相差 90°，解读角度时
-需要留意当前使用的是哪条规则。
+θ+90° 的纹线，载波方向为 θ 的滤波器会给出强响应。身份锚点默认采用经典
+CompCode 的有符号实部最小判决（``real_min``），每个尺度选实部响应最小的
+载波方向；``max`` / ``min`` 幅值竞争仅作对照。
 
 尺度约定
 --------
@@ -30,13 +29,15 @@ Gabor 核是高斯包络调制的复正弦，其频域响应是一个中心在
 填充，避免 FFT 的循环边界把纹理绕回图像另一侧。
 
 典型用法：
-    from defense.gabor import (make_gabor_bank, gabor_magnitude,
-                               dominant_orientation, orientation_histogram)
+    from defense.gabor import (make_gabor_bank, compete_orientation,
+                               gabor_magnitude, dominant_orientation,
+                               orientation_histogram)
 
     bank = make_gabor_bank(224, 224, wavelengths=[4, 8, 16, 24],
                            orientations=6, device='cuda')
+    codes = compete_orientation(images, bank)        # [N, S, H, W]，real_min
     magnitude = gabor_magnitude(images, bank)        # [N, S*O, H, W]
-    codes = dominant_orientation(magnitude, bank)    # [N, S, H, W]
+    codes = dominant_orientation(magnitude, bank, 'max')  # 幅值对照
     hist = orientation_histogram(codes, bank, grid=4)  # [N, S, G, G, O]
 """
 
@@ -49,6 +50,9 @@ import torch.nn.functional as F
 DEFAULT_WAVELENGTHS = (4.0, 6.0, 8.0, 12.0, 16.0, 24.0)
 DEFAULT_ORIENTATIONS = 6
 DOMINANCE_RULES = ('min', 'max')
+# 经典 CompCode 判决：在有符号实部响应上取最小，而非在幅值上竞争。
+REAL_DOMINANCE = 'real_min'
+COMPETITION_RULES = (REAL_DOMINANCE, *DOMINANCE_RULES)
 
 
 @dataclass(frozen=True)
@@ -199,6 +203,16 @@ def gabor_magnitude(images, bank, filter_chunk=8):
     K = num_scales × num_orientations，顺序为尺度优先（先遍历波长，再遍历
     方向）。filter_chunk 控制一次逆变换的滤波器数量，仅影响显存占用。
     """
+    return _gabor_component(images, bank, filter_chunk, real=False)
+
+
+@torch.no_grad()
+def gabor_real(images, bank, filter_chunk=8):
+    """返回有符号的偶对称响应，供 CompCode 方向判决使用。"""
+    return _gabor_component(images, bank, filter_chunk, real=True)
+
+
+def _gabor_component(images, bank, filter_chunk, real):
     images = _as_grayscale(images).to(device=bank.masks.device,
                                       dtype=bank.masks.dtype)
     _check_bank(images, bank)
@@ -216,7 +230,8 @@ def gabor_magnitude(images, bank, filter_chunk=8):
         stop = min(start + filter_chunk, bank.num_filters)
         response = torch.fft.ifft2(
             spectrum * bank.masks[start:stop][None, :, :, :])
-        output[:, start:stop] = response[..., top:bottom, left:right].abs()
+        cropped = response[..., top:bottom, left:right]
+        output[:, start:stop] = cropped.real if real else cropped.abs()
     return output
 
 
@@ -245,11 +260,7 @@ def gabor_response(images, bank, filter_chunk=8):
 def dominant_orientation(magnitude, bank, rule='min'):
     """按竞争规则选取每个像素的主方向，返回 [N, S, H, W] 的编码。
 
-    ``rule='min'`` 采用 CompCode 式的最小响应规则（本文用解析 Gabor 幅度
-    实现）：取响应最小的滤波器，其载波方向等于该像素的纹线方向。
-    ``rule='max'`` 取响应最强的滤波器，其载波方向是纹线
-    法向；两种规则是同一滤波器组上的不同竞争判决，方向语义相差 90°，分析
-    稳定性时可在同一数据上对比，但解释具体角度时需要区分。
+    在传入的实数分数上按方向取最小或最大值。分数可以是幅值或有符号的实部。
     """
     if rule not in DOMINANCE_RULES:
         raise ValueError(f'不支持的主方向规则 {rule!r}，可选 {", ".join(DOMINANCE_RULES)}')
@@ -262,6 +273,24 @@ def dominant_orientation(magnitude, bank, rule='min'):
     scores = magnitude.reshape(n, bank.num_scales, bank.num_orientations, -1)
     index = scores.argmin(dim=2) if rule == 'min' else scores.argmax(dim=2)
     return index.reshape(n, bank.num_scales, height, width)
+
+
+@torch.no_grad()
+def compete_orientation(images, bank, rule=REAL_DOMINANCE, filter_chunk=8):
+    """按竞争规则直接从像素图得到方向编码，返回 ``[N, S, H, W]``。
+
+    ``real_min`` 是经典 CompCode 判决：在**有符号实部**响应上取最小方向；
+    ``max`` / ``min`` 则在幅值响应上竞争。三种规则共享同一滤波器组和方向
+    索引，因此可以在同一数据上直接比较。
+    """
+    if rule not in COMPETITION_RULES:
+        raise ValueError(f'不支持的主方向规则 {rule!r}，'
+                         f'可选 {", ".join(COMPETITION_RULES)}')
+    if rule == REAL_DOMINANCE:
+        scores = gabor_real(images, bank, filter_chunk)
+        return dominant_orientation(scores, bank, 'min')
+    scores = gabor_magnitude(images, bank, filter_chunk)
+    return dominant_orientation(scores, bank, rule)
 
 
 def orientation_histogram(codes, bank, grid=4, eps=1e-8):

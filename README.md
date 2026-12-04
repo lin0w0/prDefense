@@ -14,6 +14,7 @@ prDefense/
 ├── data/                        # 同济掌纹数据加载
 ├── defense/
 │   ├── identity_anchor.py       # 当前方法：注册、检索、原型修正
+│   ├── contrastive_purification.py  # 实验分支：Gabor 身份锚点对比净化
 │   ├── gabor.py                 # 多尺度多方向 Gabor 滤波器组与方向码
 │   ├── guided.py                # Gabor 引导滤波（探索基线）
 │   ├── features.py              # 分类层前的嵌入提取
@@ -25,6 +26,11 @@ prDefense/
 │   ├── evaluate.py              # 模型识别率复现
 │   ├── generate_adv.py          # 对抗样本生成
 │   ├── evaluate_anchor_correction.py   # 当前方法评估
+│   ├── evaluate_contrastive_purification.py  # 对比净化实验评估
+│   ├── compare_cr_compcode.py   # 与 CR_CompCode 原方法的配对对照
+│   ├── summarize_cr_compcode.py # 对照实验汇总与配对区间
+│   ├── plot_anchor_sensitivity.py   # 原型权重灵敏度热图
+│   ├── visualize_gabor_process.py   # Gabor 处理过程可视化（干净 vs 对抗）
 │   └── explorations/            # 第一阶段探索脚本（历史分析用）
 ├── tests/                       # 模块自检（unittest）
 ├── utils/                       # 特征与对抗样本发现工具
@@ -100,6 +106,33 @@ python scripts/generate_adv.py --attack apgd --model resnet18 --steps 30
 `--combined` 会再生成 `outputs/adv/all_runs.csv` 横向汇总表，`--dry-run`
 只检查不写文件。该脚本是开发期工具，未纳入版本跟踪。
 
+## Gabor 处理过程可视化
+
+`scripts/visualize_gabor_process.py` 取同一编号的干净图与 `outputs/adv` 对抗图，
+逐级展示 Gabor 推理路径，并给出 N 对样本的分尺度统计：
+
+```powershell
+python scripts/visualize_gabor_process.py                    # 默认 cw / resnet18 / 最大 ε，64 对样本
+python scripts/visualize_gabor_process.py --attack pgd --model vgg16 --epsilon 4
+python scripts/visualize_gabor_process.py --sample 00003 --num-samples 128
+python scripts/visualize_gabor_process.py --attack cw-l2      # 唯一一次非 eps 运行时自动选中
+```
+
+输出到 `results/gabor_visualization/<攻击>_<模型>_<强度>_session<批次>/`：
+
+| 文件 | 内容 |
+| --- | --- |
+| `01_gabor_filterbank.png/pdf` | 逐尺度 × 6 方向的解析响应，每行左侧干净、右侧对抗 |
+| `02_gabor_views.png/pdf` | 多尺度方向能量视图及绝对差异，标注响应相关与能量比 |
+| `03_orientation_codes.png/pdf` | 竞争方向码与编码变化图，标注一致率和平均角度误差 |
+| `04_guided_output.png/pdf` | 单尺度与多尺度 Gabor 引导滤波输出，标注残余扰动 |
+| `05_statistics.png/pdf` | N 对样本的分尺度曲线与尺度 × 方向热图 |
+| `metrics.csv` / `run_info.json` | 逐图逐尺度指标与运行参数 |
+
+方向码默认使用 `real_min`，逐尺度选择有符号实部响应最小的方向。`max` 和 `min` 分别选择最大和最小幅值。展示用的 Gabor 视图逐图归一化到 `[0, 1]`，相关与能量比
+则使用未归一化的解析幅度计算；滤波器组图按每个滤波器自身的 99.5 分位归一化，
+色标不能跨滤波器比较。
+
 ## Gabor 身份锚点 + 深度原型修正（当前方法）
 
 ### 动机
@@ -109,17 +142,115 @@ python scripts/generate_adv.py --attack apgd --model resnet18 --steps 30
 不是主要问题。因此用 Gabor 特征找“这张图最像哪个已注册身份”，再用该身份的
 干净深度原型把受扰特征的方向拉回去。
 
+![注册、检索身份、选择原型及修正分类的推理流程](docs/figures/anchor_pipeline_ai.png)
+
+图中掌纹为 AI 生成的流程示意素材，示意图对应历史幅值最大配置。
+
+### 与 Zhang 等（2017）CR_CompCode 的配对对照
+
+[作者主页](https://cslinzhang.github.io/ContactlessPalm/)提供 MATLAB 原版，本地入口为
+`learn_from/CR_CompCode/main.m`。`scripts/compare_cr_compcode.py` 按原版参数提取
+128×128 ROI 的六向实部最小方向码，在中心 126×126 区域统计 9×9 个块的直方图。
+每块边长 14 像素；拼接并归一化后得到 486 维描述子。CRC_RLS 正则系数为 1.35，
+按身份比较平方重建残差。对照实验交叉使用论文和项目描述子、CRC 和余弦最近邻，
+并计算项目当前默认的深度原型修正结果。项目描述子使用当前默认的 `real_min`
+实部最小判决（规则选择见[竞争规则选择](#竞争规则选择)）。
+
+```powershell
+python scripts/compare_cr_compcode.py
+python scripts/compare_cr_compcode.py --shared-roi
+```
+
+默认使用 session1 全部 6,000 张图注册，查询 session2 全部 6,000 张图及同编号的
+ResNet-18 受扰图（ε=4/255）。下表为默认输入流程的 Rank-1（%）。
+
+| 查询集 | 论文特征 + 余弦 | 论文特征 + CRC（原方法） | 项目特征 + 余弦 | 项目特征 + CRC | 项目最终分类（α=0.75） |
+|---|---:|---:|---:|---:|---:|
+| 干净 | 98.37 | 98.78 | 99.48 | 99.88 | 99.48 |
+| CW | 98.37 | 98.87 | 99.18 | 99.68 | 99.18 |
+| PGD | 98.22 | 98.57 | 97.17 | 98.68 | 97.17 |
+| BIM | 98.23 | 98.68 | 98.47 | 99.38 | 98.47 |
+| APGD | 98.17 | 98.42 | 95.87 | 98.40 | 95.87 |
+
+原始 ROI 是 128×128，已保存的受扰图是 224×224。默认运行按各自方法的输入尺寸处理；
+`--shared-roi` 将同一 128×128 输入交给两条管线，项目管线再升采样到 224×224。
+输出目录 `results/cr_compcode/resnet18_eps4/` 和其 `shared_roi/` 子目录各保存
+逐图预测与正确识别数。上述攻击样本由源 CNN 生成。
+统一 ROI 后，项目最终分类在干净、CW、PGD、BIM、APGD 上分别正确识别
+5,969、5,955、5,837、5,902、5,769 张。论文方法的逐图预测与默认运行一致。
+PGD 和 APGD 上的差距在控制输入分辨率后仍然存在。
+
+#### 完整模型与攻击条件验证
+
+```powershell
+foreach ($model in 'resnet18','vgg16') {
+    python scripts/compare_cr_compcode.py --model $model --all-runs
+    python scripts/compare_cr_compcode.py --model $model --all-runs --shared-roi
+}
+python scripts/summarize_cr_compcode.py
+```
+
+`--all-runs` 枚举该模型所有归档的 session2 样本目录。每个条件的
+`current_final` 和 `crc_final` 都实际经过原型修正（α=0.75）和对应 CNN 的分类头。
+`cnn_raw` 为相同输入的未修正分类。`results/cr_compcode/full_rank1_pct.csv` 汇总
+所有方法的百分比；`full_paired_differences.csv` 给出配对净差（百分点）、仅一方正确
+的样本数及按手掌重采样的 95% 区间。两份输入协议分开统计。受扰平均值对各条件等权，
+重复出现的同一手掌在每次 bootstrap 中共同抽取。
+
+默认输入下，两个模型的 18 个受扰条件等权平均，论文方法为 **98.74%**，
+当前余弦锚点最终分类为 **98.56%**，当前特征 + CRC 锚点最终分类为 **99.43%**。
+后者相对当前方法净多识别对 941 个查询条件实例，平均提高 0.87 个百分点
+（按手掌配对 bootstrap 的 95% 区间为 0.51 至 1.28）。相对论文方法提高
+0.69 个百分点（0.17 至 1.28）。在 APGD ε=4/255 上，论文方法分别多识别对
+1 张（ResNet-18）和 19 张（VGG-16）。统一 128×128 ROI 后，三者受扰平均值依次为
+98.74%、98.57%、99.46%。这些数值来自已有 CNN 攻击样本上的配对比较。
+
 ### 注册阶段
 
 对 session1 的每张干净掌纹同时提取两种表示：
 
-- **Gabor 描述子**：多尺度、多方向竞争方向码（默认 `max` 规则，λ=4/6/8/12/16/24、
+- **Gabor 描述子**：多尺度、多方向竞争方向码（默认 `real_min`，采用经典 CompCode 的实部最小判决，λ=4/6/8/12/16/24、
   6 方向）按 4×4 分块统计方向直方图，拼接后逐图 L2 归一化。逐张保留，用于检索；
 - **深度原型**：冻结 CNN 分类层之前的嵌入向量。同一身份的向量先逐图 L2
   归一化，再求均值并重新归一化，得到该身份的单位原型 \(p_c\)。
 
 Gabor 描述子与 CNN 向量不在同一空间，二者通过“注册身份”关联，因此不需要
 直接比较两种特征。
+
+### 竞争规则选择
+
+方向码的“竞争”步骤有三种候选实现：早期默认的幅值最大（`max`）、幅值最小
+（`min`），以及经典 CompCode 的有符号实部最小（`real_min`）。三者在同一批
+session1→session2 配对查询上的全量 Rank-1（%）如下；干净查询与模型无关，
+受扰均值为两个模型、9 个攻击条件共 18 个条件的等权平均：
+
+| 规则 | 干净 | 18 个受扰条件均值 | ResNet APGD ε=4 | VGG APGD ε=4 |
+| --- | ---: | ---: | ---: | ---: |
+| `max` | 99.07 | 96.86 | 91.03 | 91.48 |
+| `min` | 97.38 | 95.11 | 89.07 | 90.73 |
+| `real_min` | **99.48** | **98.56** | **95.87** | **96.23** |
+
+`real_min` 在全部受扰条件和干净查询上都取得最高 Rank-1。以两两配对口径
+看，干净查询上 `real_min` 比 `max` 多识别对 34 张、少 9 张；ResNet-18
+CW ε=4 上多 44 张、少 16 张。18 个受扰条件合计，`real_min` 相对 `max`
+多 2,145 个正确样本、少 309 个。因此身份锚点默认使用 `real_min`，
+`max` / `min` 保留为消融对照：
+
+```powershell
+python scripts/explorations/compare_compcode_rules.py --output results/compcode_rule_ablation/all_both
+python scripts/explorations/compare_compcode_rules.py --model resnet18 --output results/compcode_rule_ablation/all_resnet18
+python scripts/explorations/compare_compcode_rules.py --model vgg16 --output results/compcode_rule_ablation/all_vgg16
+python scripts/explorations/compare_compcode_rules.py --attack cw --epsilon 4 --output results/compcode_rule_ablation/cw_both
+```
+
+脚本默认对 **resnet18 和 vgg16 两个模型**、每个模型的**全部攻击和全部预算**
+（包括 CW-L2）运行；图库和干净查询只编码一次。用 `--model` / `--attack` /
+`--epsilon` 收窄条件，三者都接受多个值，例如
+`--model resnet18 --attack pgd cw --epsilon 1 4`。`--all-runs` 仍可作为
+强制全量的显式写法。每个模型单独写
+`summary_<模型>.csv` / `paired_predictions_<模型>.csv`，另有一份合并的
+`summary.csv` / `paired_predictions.csv`。不同运行请用 `--output` 分目录保存；
+脚本每次会覆盖目标目录里的同名文件。
 
 ### 测试与修正
 
@@ -137,8 +268,9 @@ z_{\mathrm{corr}}
 
 修正后的向量送入原分类头重新预测。整个过程不更新 CNN 参数，推理时不需要
 攻击类型、扰动预算、真实身份或攻击前的干净图。\(\alpha=0\) 退化为原始特征，
-\(\alpha=1\) 只保留原型方向而沿用查询特征的长度。当前在开发身份上选定
-\(\alpha=0.75\)，所有测试条件共用这个值。
+\(\alpha=1\) 只保留原型方向而沿用查询特征的长度。主实验按经验取
+\(\alpha=0.75\)，两个模型在所有测试条件下均使用该值。灵敏度分析比较了
+\(\alpha\in\{0,0.25,0.5,0.75,1\}\) 时干净样本和各攻击条件下的单张 Top-1。
 
 ### 运行
 
@@ -177,38 +309,114 @@ python scripts/evaluate_anchor_correction.py --limit 600 --balance-classes --gal
 | `feature_norm_mean` | 修正前后保持不变的深度特征 L2 长度 |
 | `group_top1_pct` | 同一手掌 10 张图平均概率的融合识别率（样本成组时） |
 
-全量 session1→session2 结果（6000 张注册、6000 张查询，\(\alpha=0.75\)，
-单张 Top-1，%）：
+以下全量结果及灵敏度图来自当前默认 `--gabor-dominance real_min` 实验
+（6000 张注册、6000 张查询，\(\alpha=0.75\)，单张 Top-1，%）：
 
 | 条件 | ResNet 原始 | ResNet 锚点 | ResNet 修正 | VGG 原始 | VGG 锚点 | VGG 修正 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 干净 | 98.62 | 99.07 | 99.07 | 86.03 | 99.07 | 99.07 |
-| PGD ε=1 | 0.00 | 98.48 | 98.48 | 0.53 | 98.18 | 98.18 |
-| PGD ε=4 | 0.00 | 93.97 | 93.97 | 0.20 | 93.72 | 93.72 |
-| BIM ε=1 | 0.00 | 98.50 | 98.50 | 0.55 | 98.18 | 98.18 |
-| BIM ε=4 | 0.00 | 96.42 | 96.42 | 0.55 | 94.67 | 94.67 |
-| CW ε=1 | 16.37 | 99.02 | 99.02 | 6.50 | 99.05 | 99.05 |
-| CW ε=4 | 0.47 | 98.72 | 98.72 | 0.38 | 98.75 | 98.75 |
-| CW-L2 | 0.02 | 98.52 | 98.52 | 0.00 | 98.48 | 98.48 |
-| APGD ε=1 | 0.00 | 98.27 | 98.27 | 0.38 | 98.02 | 98.02 |
-| APGD ε=4 | 0.00 | 91.03 | 91.03 | 0.15 | 91.48 | 91.48 |
+| 干净 | 98.62 | 99.48 | 99.48 | 86.03 | 99.48 | 99.48 |
+| PGD ε=1 | 0.00 | 99.22 | 99.22 | 0.53 | 99.18 | 99.18 |
+| PGD ε=4 | 0.00 | 97.17 | 97.17 | 0.20 | 97.07 | 97.07 |
+| BIM ε=1 | 0.00 | 99.27 | 99.27 | 0.55 | 99.22 | 99.22 |
+| BIM ε=4 | 0.00 | 98.47 | 98.47 | 0.55 | 97.85 | 97.85 |
+| CW ε=1 | 16.37 | 99.47 | 99.47 | 6.50 | 99.43 | 99.43 |
+| CW ε=4 | 0.47 | 99.18 | 99.18 | 0.38 | 99.23 | 99.23 |
+| CW-L2 | 0.02 | 99.35 | 99.35 | 0.00 | 99.30 | 99.30 |
+| APGD ε=1 | 0.00 | 99.23 | 99.23 | 0.38 | 99.30 | 99.30 |
+| APGD ε=4 | 0.00 | 95.87 | 95.87 | 0.15 | 96.23 | 96.23 |
 
-读取自 `results/anchor_correction/session2_20261202_234355_results.csv`
-（本地结果目录不纳入版本跟踪）。几点解读：
+读取自 `results/anchor_correction/session2_20261204_022435_results.csv`
+（本地结果目录不纳入版本跟踪）。历史 `max` 运行保留在
+`session2_20261202_234355_results.csv` 作为规则对照。几点解读：
 
 - \(\alpha=0.75\) 时，修正 Top-1 在所有条件上等于 Gabor 锚点 Top-1；
   oracle（真实标签原型）全部为 100%。这说明分类头会把原型方向稳定映射到
   对应身份，较大 \(\alpha\) 下修正实际上是把预测“路由”到检索身份，方法
   上限由 Gabor 检索 Rank-1 决定。锚点正确时，修正 Top-1 为 100%。
-- \(\alpha=0.25\) 保留更多原 CNN 证据：ResNet-18 干净 99.57%、CW ε=1
-  99.12%、CW ε=4 86.18%；但对 PGD/BIM/APGD 几乎无效。\(\alpha=0.5\)
-  介于两者之间。\(\alpha\) 控制的是“干净/弱攻击准确率”与“强攻击鲁棒性”
-  的取舍，不是单调的越大越好。
+- \(\alpha=0.25\) 保留更多原 CNN 证据：ResNet-18 干净 99.70%、CW ε=1
+  99.48%、CW ε=4 86.52%；但对 PGD/BIM/APGD 几乎无效。\(\alpha=0.5\)
+  时 VGG-16 明显恢复（PGD ε=4 81.42%、APGD ε=4 87.73%），ResNet-18
+  仍偏低（8.72%、6.67%）。\(\alpha\) 控制的是“干净/弱攻击准确率”与
+  “强攻击鲁棒性”的取舍，不是单调的越大越好。
 - 同一手掌 10 张图平均概率的融合识别率在 \(\alpha=0.75\) 下更高：
-  ResNet-18 的攻击条件为 95.67–99.67%，VGG-16 为 97.50–99.67%；
-  例如 APGD ε=4 为 95.67% / 97.50%。
-- 修正后特征与锚点原型的余弦从原始的 0.45–0.90 升到约 0.97–0.99，
+  ResNet-18 的攻击条件为 98.17–99.83%，VGG-16 为 98.50–99.83%；
+  例如 APGD ε=4 为 98.17% / 98.50%。
+- 修正后特征与锚点原型的余弦从原始的 0.44–0.90 升到约 0.97–0.99，
   特征 L2 长度保持不变。
+
+### 设计证据链
+
+方法由一组逐步收紧的设计决策组成。一句话论证是：对抗扰动让 CNN 的类别
+证据沿特征方向漂移，但大尺度 Gabor 方向码仍保留身份；因此先用 Gabor 检索
+确定身份，再把深度特征方向拉回该身份原型，最后由原分类头复判。下表把
+“观察到什么 → 因此怎么设计 → 证据在哪”串起来；除特别说明外，数字均为
+session1 注册、session2 查询、6000 张图库 / 6000 张查询、单张 Top-1（%）。
+
+| 环节 | 观察 | 设计决策 | 复现入口 | 关键证据 |
+| --- | --- | --- | --- | --- |
+| 1. 攻击确实破坏 CNN | PGD/BIM/APGD ε=4 下两模型 Top-1 降到 0.00–0.55%，CW ε=4 为 0.47 / 0.38% | 需要推理期防御 | `scripts/evaluate.py`、`scripts/generate_adv.py` | 主表“原始”列 |
+| 2. 损伤主要在特征方向 | 干净→APGD ε=4，查询特征与身份原型的余弦从 0.90 / 0.84 降到 0.44 / 0.50；用真实身份原型校正方向、保留受扰查询自身的长度，Top-1 为 100% | 只修正方向，保留查询特征长度 | `scripts/evaluate_anchor_correction.py` | `oracle_top1_pct`、`cosine_before/after_mean` |
+| 3. Gabor 方向码保留身份 | 多尺度联合方向码在 APGD ε=4 下仍有 95.88 / 96.30% Rank-1；PGD ε=4 为 97.17 / 97.05%，CW ε=4 为 99.17 / 99.22%；相对干净最多下降 3.6 个百分点 | 用 Gabor 方向码而不是受扰 CNN 特征检索身份 | `scripts/explorations/analyze_gabor_robustness.py` | `results/gabor_robustness/session2_real_min_20261204_004927_identity.csv` |
+| 4. 大尺度更稳定 | APGD ε=4 下单尺度 Rank-1：λ=4 为 0.43 / 0.65%，λ=16 为 85.38 / 88.35%，λ=24 为 91.10 / 92.58% | 多尺度、多方向联合描述子 | 同上 | 同上的 `_identity.csv` |
+| 5. 判决规则 | 三种规则的全量配对检索：`real_min` 干净 99.48%、18 个受扰条件均值 98.56%；`max` 99.07%、96.86%；`min` 97.38%、95.11% | 默认 `real_min`（经典 CompCode） | `scripts/explorations/compare_compcode_rules.py` | `results/compcode_rule_ablation/` |
+| 6. 修正强度可调 | α=0.75 时所有条件 `corrected = anchor`，oracle 100%；α=0.25 保留干净/CW，但 PGD/BIM/APGD 几乎无效 | 主实验取 α=0.75 | `evaluate_anchor_correction.py --sweep-alphas` | `results/anchor_correction/` |
+| 7. 方法上限 | 锚点正确的样本修正后 100% 正确；oracle 全部 100% | 上限由 Gabor 检索 Rank-1 决定 | 同上 | `corrected_given_anchor_top1_pct` |
+| 8. 跨模型、跨攻击 | 10 个条件 × 2 模型上修正 Top-1 为 95.87–99.48%；同手掌 10 图融合为 98.17–99.83% | 不依赖攻击类型、预算或真实标签 | 同上 | 主表、`group_top1_pct` |
+| 9. 相对已有方法 | 18 个受扰条件等权平均：论文 CR_CompCode 98.74%，当前余弦锚点 98.56%，当前特征 + CRC 锚点 99.43% | 当前描述子/锚点不弱于经典方法 | `scripts/compare_cr_compcode.py`、`scripts/summarize_cr_compcode.py` | `results/cr_compcode/` |
+
+复现动机分析（也可用统一入口 `main.py analysis`，默认包含第 3–5 行）：
+
+```powershell
+python scripts/explorations/analyze_gabor_robustness.py --dominance max      # 证据链第 3、4 行的历史 max 运行
+python scripts/explorations/analyze_gabor_robustness.py --dominance min      # 幅值最小对照
+python scripts/explorations/analyze_gabor_robustness.py --dominance real_min # 当前脚本默认，也是当前防御方法使用
+python scripts/explorations/compare_compcode_rules.py --output results/compcode_rule_ablation/all_both
+```
+
+**证据链的边界**：
+
+- α=0.75 时修正结果与锚点检索完全一致，方法上限就是 Gabor Rank-1；
+  APGD ε=4 的 95.87 / 96.23% 是当前最弱条件，剩余约 4 个百分点没有
+  被修正环节找回。
+- 细尺度最不稳定：APGD ε=4 下 λ=4 的单尺度 Rank-1 仅 0.43 / 0.65%，
+  响应能量比约 +6.8 / +7.1 dB，方向角误差约 35°；λ=24 的角误差约 6–7°。
+  当前默认仍保留全部六个尺度，这是干净/CW 与强攻击之间的经验折中；
+  尺度子集对最终方法的影响尚未纳入主实验。
+- 第 3、4 行使用 `real_min` 全量运行
+  `results/gabor_robustness/session2_real_min_20261204_004927_*`（6000 查询，
+  两个模型，全部攻击）。与历史 `max` 相比，`real_min` 把 APGD ε=4 的
+  多尺度检索从 91.00 / 91.43% 提到 95.88 / 96.30%。`max` / `min` 结果
+  保留在 `results/gabor_robustness/` 作为消融对照。
+- 所有攻击都是针对 CNN 生成的**非自适应**攻击，尚未测试同时破坏
+  Gabor 描述子与 CNN 特征的自适应攻击；这是方法声明的适用边界。
+- CR_CompCode 对照使用已有 CNN 攻击样本上的配对比较，不代表跨模型
+  迁移攻击。
+
+### 原型权重灵敏度
+
+![两个模型在五种原型权重下的单图 Top-1 与单独 Gabor 检索结果](docs/figures/anchor_sensitivity.png)
+
+每格为 6000 张查询图的单张 Top-1（%）。从左到右读取同一模型的各列，可看到
+从原 CNN（α=0）到完全采用原型方向（α=1）的变化。粗体 0.75 为经验取值，
+每个模型最右侧的 Gabor 列为单独检索的对照。在所测条件下，0.75 列与 Gabor
+列的准确率逐行相同。攻击名称后的分数为像素扰动预算，CW-L2 单独列出。
+
+[矢量 PDF](docs/figures/anchor_sensitivity.pdf) · [可编辑 SVG](docs/figures/anchor_sensitivity.svg)
+
+### 复现灵敏度热图
+
+在安装项目依赖的 Python 环境中，从项目根目录运行：
+
+```powershell
+python scripts/plot_anchor_sensitivity.py
+```
+
+脚本在 `docs/figures/` 下生成 PNG、PDF 和 SVG 格式的灵敏度热图。
+默认读取[随图数据](docs/figures/data/anchor_sensitivity.csv)，其中 100 行取自
+`session2_20261204_022435_results.csv`（当前默认 `real_min`，两个模型 ×
+十个条件 × 五个权重），保留绘图用列及条件标识。
+复现热图无需掌纹图像、模型权重或 GPU。重新评估后，可将同格式的双模型参数扫描长表
+路径作为第一个参数传入，并用 `--output` 指定输出文件前缀。
 
 ### 代码中调用
 
@@ -237,6 +445,160 @@ anchor = output.anchor_labels                     # Gabor 检索到的身份
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+## Gabor 身份锚点对比净化（实验性扩展）
+
+> 本节是当前主方法之外的实验分支，不改变上面的“Gabor 身份锚点 + 深度原型
+> 修正”推理路径。主方法仍是论文主线；本节探索“让原模型接收矫正后的图像并
+> 自行分类”的路线。
+
+### 动机
+
+主方法在 \(\alpha=0.75\) 时修正 Top-1 与 Gabor 锚点 Top-1 相等，说明高
+\(\alpha\) 下它实际上是把预测路由到检索身份。如果目标是“矫正输入，让原模型
+恢复正确分类”，需要在输入空间或干净特征流形上做修正，而不是只把特征方向
+拉向类原型。
+
+CSR（Contrastive Spectral Rectification）的框架是：正锚点吸引、负锚点排斥、
+输入空间 PGD、best-step 跟踪。CSR 用低通图特征作正锚点；掌纹身份信息在
+脊线结构里，低通可能破坏身份。这里改用 **Gabor 检索身份的干净图库特征** 作
+正锚点。
+
+### 方法
+
+1. **注册**：session1 每张干净图提取 Gabor 描述子、CNN 深度特征和池化 Gabor
+   签名，逐图保留。
+2. **检索**：查询图 Gabor 描述子余弦检索得到锚点身份 \(c^*\)。
+3. **正/负锚点**：
+   - 正锚点 \(z^+\)：\(c^*\) 的干净图库中与查询最近的深度特征；可用
+     `--positive-k` 取 top-k 加权；
+   - 负锚点 \(z^-\)：查询自身的深度特征（detach）。
+4. **输入空间对比 PGD**：
+
+   \[
+   \mathcal{L}(x)=
+   (1-\cos(f(x),z^+))
+   -\lambda\big(1-\cos(f(x),z^-)\big)
+   +\mu\big(1-\cos(g(x),g^+)\big)
+   +\nu\|x-x_{\mathrm{adv}}\|_2^2
+   \]
+
+   其中 \(g(x)\) 是池化 Gabor 响应签名，\(g^+\) 是正锚点图的签名。每步投影回
+   \([0,1]\) 和 \(x_{\mathrm{adv}}\) 的 \(L_\infty\) 球。
+5. **best-step + early-stop**：记录对比分数最高的图；当原模型以足够 margin
+   判成 \(c^*\) 时提前停止。
+6. **可选检测门控**：`--detect-thresh` 用原图/低通图特征余弦判断是否对抗，
+   只净化被判定为对抗的样本。
+7. **输出**：把 \(x_{\mathrm{corr}}\) 送回原模型，使用模型自己的分类结果。
+
+### 与相关方法的区别
+
+| 方法 | 正锚点 | 负锚点 | 输出 |
+| --- | --- | --- | --- |
+| CSR | 低通图特征 | 对抗特征 | 净化图给 CLIP |
+| 旧的测试时对比矫正 | Gabor 引导滤波图特征 | 对抗特征 | 更新输入 |
+| 主方法 | 类原型 | 无 | 修正特征给分类头 |
+| GIACP | 锚点身份最近的干净图库特征 | 对抗特征 | 净化图给原模型 |
+
+### 运行
+
+```powershell
+# 600 类平衡子集快速验证
+python scripts/evaluate_contrastive_purification.py `
+  --model resnet18 --limit 600 --balance-classes `
+  --gallery-limit 600 --gallery-balance-classes `
+  --attack cw --epsilon 4 --steps 3 --batch-size 16 --filter-chunk 8
+
+# 全量：两个模型、全部攻击/预算，图库缓存避免重复注册
+python scripts/evaluate_contrastive_purification.py `
+  --device cuda --steps 5 --batch-size 16 --gallery-batch-size 16 `
+  --filter-chunk 8 --gallery-cache results/contrastive_purification/gallery `
+  --output results/contrastive_purification/full --per-image
+```
+
+VGG-16 全量若在 16/8 下 OOM，可单独用 `--model vgg16 --filter-chunk 4` 补跑；
+`filter-chunk` 只改变 Gabor 滤波器的分块方式，不改变数学结果。
+
+主要参数：
+
+| 参数 | 默认 | 说明 |
+| --- | ---: | --- |
+| `--steps` | 5 | 输入空间 PGD 步数 |
+| `--purify-eps` | 4 | 净化预算，单位 1/255 |
+| `--step-size` | 1 | 符号梯度步长，单位 1/255 |
+| `--lambda-neg` | 0.5 | 负锚点排斥权重 |
+| `--mu-gabor` | 0.1 | Gabor 一致性权重；0 关闭 |
+| `--nu-prox` | 0 | 输入邻近 L2 正则 |
+| `--cls-weight` | 0 | 锚点分类交叉熵权重 |
+| `--margin-tau` | 1.0 | early-stop 的 logit margin |
+| `--positive-k` | 1 | 正锚点取最近 k 张干净图 |
+| `--detect-thresh` | 无 | 低通一致性检测阈值；缺省净化全部样本 |
+
+### 输出与指标
+
+结果写入 `results/contrastive_purification/`：
+
+- `session<批次>_<时间>_results.csv`：一行一个「模型 × 条件」；
+- `_table.csv`：按条件汇总的宽表；
+- `_per_image.csv`：逐图明细（`--per-image`）；
+- `_run_info.json`：Gabor、净化参数与方法定义。
+
+除 Top-1 外，CSV 还包含：
+
+| 指标 | 含义 |
+| --- | --- |
+| `purified_given_anchor_top1_pct` | 锚点正确时的净化 Top-1 |
+| `cos_before/after_pos_mean` | 净化前后与正锚点的余弦 |
+| `cos_after_neg_mean` | 净化后与负锚点的余弦（应下降） |
+| `cos_before/after_clean_mean` | 与**真实干净特征**的余弦，仅评测诊断 |
+| `gabor_before/after_mean` | 与正锚点 Gabor 签名的余弦 |
+| `steps_mean` / `active_pct` | 平均最佳步数 / 实际净化比例 |
+
+`cos_after_clean_mean` 用来区分“真正复原”和“路由”：如果它上升，说明矫正
+后的特征更接近真实干净特征，而不只是靠近锚点原型。
+
+### 全量结果
+
+ResNet-18 全量（6000 注册 / 6000 查询，`batch 16`、`filter-chunk 8`、`steps 5`、
+不做检测门控）：
+
+| 条件 | baseline | Gabor 锚点 | 净化后 | 锚点正确时净化 | 10 图融合 | cos(z, 干净) 前→后 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 干净 | 98.62 | 99.48 | 99.27 | 99.77 | 99.83 | 1.00 → 0.99 |
+| PGD ε=1 | 0.00 | 99.22 | 53.35 | 53.77 | 65.50 | 0.68 → 0.90 |
+| PGD ε=4 | 0.00 | 97.17 | 71.57 | 73.65 | 91.50 | 0.55 → 0.81 |
+| BIM ε=1 | 0.00 | 99.27 | 48.27 | 48.62 | 57.83 | 0.71 → 0.90 |
+| BIM ε=4 | 0.00 | 98.47 | 56.48 | 57.36 | 72.33 | 0.60 → 0.82 |
+| CW ε=1 | 16.40 | 99.47 | 50.30 | 50.57 | 68.17 | 0.95 → 0.92 |
+| CW ε=4 | 0.47 | 99.18 | 98.53 | 99.34 | 99.83 | 0.81 → 0.89 |
+| CW-L2 | 0.02 | 99.35 | 90.40 | 90.99 | 96.83 | 0.83 → 0.90 |
+| APGD ε=1 | 0.00 | 99.23 | 41.65 | 41.97 | 51.00 | 0.63 → 0.88 |
+| APGD ε=4 | 0.00 | 95.87 | 78.08 | 81.45 | 91.17 | 0.49 → 0.80 |
+
+这组全量结果比 600 类平衡子集（CW ε=4 净化 97.50%）低得多，说明小规模子集
+过于乐观。当前配置下，除 CW ε=4 和 CW-L2 外，净化 Top-1 明显低于 Gabor 锚点；
+`cos(z, 干净)` 普遍上升，但还不足以让原模型稳定回到正确类别。主要可能原因：
+
+- best-step 分数只包含对比相似度，没有分类 margin；可以调大 `--cls-weight`；
+- 正锚点取单张最近的干净图库特征，弱攻击时可能把特征拉向另一个同身份样本，
+  可尝试 `--positive-k 2/3` 或多步/更大净化预算；
+- 当前只跑了 5 步、ε_purify=4/255，强攻击下可能不足以回到干净流形。
+
+VGG-16 全量正在用 `filter-chunk 4` 补跑（16/8 在 VGG clean 上 CUDA OOM，
+filter-chunk 不改变数学结果，只降低峰值显存），结果待补。
+
+### 边界
+
+- 方法上限仍受锚点检索限制；锚点错误时可能朝错误身份净化。建议下一步用
+  `anchor_score` 做拒识。
+- 所有实验仍是**非自适应**攻击；尚未测试同时攻击 CNN 与对比净化目标的
+  自适应攻击。
+- 输入空间矫正可能产生不自然纹理；正式实验应补 SSIM/LPIPS 和可视化检查。
+- 默认 `--batch-size 16 --filter-chunk 8`。新方法要对输入反传到 Gabor 滤波组，
+  `batch 32` 在大图上会出现 `ptxas` 内存错误或段错误；16 更稳定。
+  VGG-16 全量在 16/8 下仍可能 OOM，此时只把 `--filter-chunk` 降到 4；
+  它只改变分块方式，不改变数学结果。全量先跑 `--gallery-cache`，避免重复注册。
+- 该方法是独立实验分支，不替代上面的主方法。
 
 ## 探索性实验与历史分析
 
@@ -395,12 +757,7 @@ FFT 会快很多。动机来自掌纹识别中的 CompCode：方向码本身具�
 
 实现要点：
 
-- 方向：θ 指 Gabor 载波方向（周期 180°）；纹线方向 = θ + 90°。竞争编码取
-  `--dominance min` 时选响应最小的滤波器，其载波方向等于纹线方向，即 CompCode
-  式的最小响应规则（本文用解析 Gabor 幅度实现）；默认 `max` 取响应最强的滤波器，
-  其载波方向是纹线法向，实测在细尺度上更稳定。两种规则是同一滤波器组上的不同
-  竞争判决，方向语义相差 90°，可在同一数据上直接对比稳定性，但解释具体角度时
-  要区分。
+- 方向：θ 指 Gabor 载波方向（周期 180°）；纹线方向 = θ + 90°。本探索脚本的 `max` 和 `min` 比较幅值，`real_min` 比较有符号实部，与身份锚点入口一致。
 - 尺度：默认 λ=4/6/8/12/16/24，σ=0.56λ，约一个倍频程带宽；表格中的
   `structure` 按 λ<8 细粒度纹理、8≤λ<16 褶皱、λ≥16 掌纹主线粗略分组。
 - 频域实现：Gabor 核的频域响应是中心在 `(cosθ/λ, sinθ/λ)` 的高斯，直接在 FFT 域
@@ -408,9 +765,10 @@ FFT 会快很多。动机来自掌纹识别中的 CompCode：方向码本身具�
   并去掉直流分量。滤波器组一次构造、按批复用。
 
 ```powershell
-python scripts/explorations/analyze_gabor_robustness.py                    # 两个模型，全部 6000 张
-python scripts/explorations/analyze_gabor_robustness.py --limit 1200 --balance-classes
-python scripts/explorations/analyze_gabor_robustness.py --dominance min    # CompCode 式最小响应
+python scripts/explorations/analyze_gabor_robustness.py --dominance max                        # 两个模型，全部 6000 张（历史 max 运行）
+python scripts/explorations/analyze_gabor_robustness.py --limit 1200 --balance-classes --dominance max
+python scripts/explorations/analyze_gabor_robustness.py --dominance min                        # 幅值最小（当前脚本裸跑默认）
+python scripts/explorations/analyze_gabor_robustness.py --dominance real_min                   # 当前防御方法使用
 python scripts/explorations/analyze_gabor_robustness.py --wavelengths 4 8 16 24 --orientations 8
 python scripts/explorations/analyze_gabor_robustness.py --model resnet18 --epsilon 4
 python scripts/explorations/analyze_gabor_robustness.py --no-identity --no-save
@@ -421,8 +779,12 @@ L∞ 预算；CW 目录下同时存在 eps1、eps4 和 c1_kappa0（实际是 CW-
 三个条件都纳入，CW-L2 在表格中单独标注。
 
 在本项目的 session1→session2 检索中，`max` 的联合和单尺度 Rank-1 都高于
-`min`；`min` 的同图锚点余弦略高，但单尺度身份区分度明显更低。因此 `max` 更
-适合作为默认的身份锚点，`min` 主要用于和 CompCode 规则对照。
+`min`；`min` 的同图锚点余弦略高，但单尺度身份区分度明显更低。该探索实验比较的是两种幅值规则。
+
+最终方法默认的 `real_min` 全量运行（`session2_real_min_20261204_004927_*`）
+进一步提高了检索：干净 Rank-1 99.48%，APGD ε=4 为 95.88 / 96.30%，
+PGD ε=4 为 97.17 / 97.05%，CW ε=4 为 99.17 / 99.22%；APGD ε=4 下单尺度
+λ=4 为 0.43 / 0.65%，λ=24 为 91.10 / 92.58%。
 
 指标口径：
 

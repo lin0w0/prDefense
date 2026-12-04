@@ -49,7 +49,7 @@ sys.path.insert(0, str(PROJECT))
 from data.dataset import IMAGE_SIZE, IMAGES_PER_ID  # noqa: E402
 from defense.gabor import DEFAULT_ORIENTATIONS, DEFAULT_WAVELENGTHS  # noqa: E402
 from defense.identity_anchor import (  # noqa: E402
-    DEFAULT_ALPHA, DEFAULT_DOMINANCE, DEFAULT_GRID, AnchorCorrectionDefense,
+    ANCHOR_RULES, DEFAULT_ALPHA, DEFAULT_DOMINANCE, DEFAULT_GRID, AnchorCorrectionDefense,
     build_gabor_bank, correct_features,
 )
 from evaluations.metrics import summarize  # noqa: E402
@@ -107,7 +107,7 @@ def parse_args():
     parser.add_argument('--gabor-grid', type=int, default=DEFAULT_GRID,
                         help='方向直方图分块数，默认 4')
     parser.add_argument('--gabor-dominance', default=DEFAULT_DOMINANCE,
-                        choices=('max', 'min'), help='方向码竞争规则，默认 max')
+                        choices=ANCHOR_RULES, help='默认 real_min 取实部最小，max/min 按幅值竞争')
     parser.add_argument('--gabor-sigma-ratio', type=float, default=0.56,
                         help='Gabor 包络标准差 / λ，默认 0.56')
     parser.add_argument('--gabor-gamma', type=float, default=0.5,
@@ -141,7 +141,7 @@ def resolve_alphas(args):
 
 def gather_conditions(names, attacks, adv_root, session, epsilon, include_clean):
     """收集跨模型的攻击运行，按（攻击, 运行）分组，缺失模型时跳过。"""
-    runs, order = [], []
+    order = []
     index = {}
     for name in names:
         for attack in attacks:

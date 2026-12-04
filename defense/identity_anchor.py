@@ -4,8 +4,8 @@
 
 1. **注册**：对每张已注册的干净掌纹提取两部分表示——
 
-   * Gabor 描述子：多尺度、多方向的竞争方向编码按分块方向直方图汇总，
-     逐图 L2 归一化后逐张保留，用于检索；
+   * Gabor 描述子：多尺度、多方向的竞争方向编码（默认 CompCode 实部
+     最小判决）按分块方向直方图汇总，逐图 L2 归一化后逐张保留，用于检索；
    * 深度向量：冻结 CNN 分类层之前的嵌入，逐图 L2 归一化后按身份求均值，
      再归一化，得到该身份的深度原型 ``p_c``。
 
@@ -42,14 +42,16 @@ from tqdm import tqdm
 
 from defense.features import EmbeddingExtractor, final_classifier
 from defense.gabor import (
-    DEFAULT_ORIENTATIONS, DEFAULT_WAVELENGTHS, DOMINANCE_RULES,
-    dominant_orientation, gabor_magnitude, make_gabor_bank,
+    COMPETITION_RULES, DEFAULT_ORIENTATIONS, DEFAULT_WAVELENGTHS,
+    REAL_DOMINANCE, compete_orientation, make_gabor_bank,
     orientation_histogram,
 )
 from utils.features import normalize_images
 
 DEFAULT_GRID = 4
-DEFAULT_DOMINANCE = 'max'
+DEFAULT_DOMINANCE = REAL_DOMINANCE
+ANCHOR_RULES = COMPETITION_RULES
+LEGACY_DOMINANCE = 'max'  # 旧图库未记录规则时沿用当时的幅值最大
 DEFAULT_ALPHA = 0.75
 
 
@@ -61,11 +63,11 @@ def build_gabor_bank(image_size, wavelengths=DEFAULT_WAVELENGTHS,
     """构造方法使用的 Gabor 滤波器组，并检查分块网格与竞争规则。
 
     参数与 :func:`defense.gabor.make_gabor_bank` 相同；``grid`` 是方向
-    直方图的分块数，``dominance`` 是 ``max``/``min`` 竞争规则。
+    直方图的分块数，``dominance`` 可选实部最小（real_min）或幅值竞争（max/min）。
     """
-    if dominance not in DOMINANCE_RULES:
+    if dominance not in ANCHOR_RULES:
         raise ValueError(f'不支持的主方向规则 {dominance!r}，'
-                         f'可选 {", ".join(DOMINANCE_RULES)}')
+                         f'可选 {", ".join(ANCHOR_RULES)}')
     if grid < 1 or grid > image_size:
         raise ValueError(f'分块数 grid={grid} 超出图像尺寸 {image_size}')
     return make_gabor_bank(
@@ -80,14 +82,14 @@ def gabor_descriptors(images, bank, grid=DEFAULT_GRID,
     """把一批像素图编码为 L2 归一化的 Gabor 身份描述子 ``[N, D]``。
 
     描述子是每个尺度、每个分块的方向编码直方图拼接后整体归一化，
-    维度为 ``num_scales × grid × grid × num_orientations``。输入必须是
-    ``[0, 1]`` 像素图；如果误传了 ImageNet 归一化后的张量，这里会直接报错。
+    维度为 ``num_scales × grid × grid × num_orientations``。默认竞争规则
+    ``real_min`` 采用经典 CompCode 的实部最小判决。输入必须是 ``[0, 1]``
+    像素图；如果误传了 ImageNet 归一化后的张量，这里会直接报错。
     """
     if images.numel() and (images.min() < -1e-3 or images.max() > 1 + 1e-3):
         raise ValueError('Gabor 描述子需要 [0, 1] 像素图，'
                          '请勿传入 ImageNet 归一化后的张量')
-    magnitude = gabor_magnitude(images, bank, filter_chunk=filter_chunk)
-    codes = dominant_orientation(magnitude, bank, dominance)
+    codes = compete_orientation(images, bank, dominance, filter_chunk)
     histogram = orientation_histogram(codes, bank, grid=grid)
     values = histogram.reshape(histogram.shape[0], -1)
     return F.normalize(values, dim=1)
@@ -106,6 +108,7 @@ class IdentityGallery:
     descriptor_labels: torch.Tensor
     prototypes: torch.Tensor
     prototype_labels: torch.Tensor
+    dominance: str | None = None  # 旧图库没有记录方向规则
 
     @property
     def num_identities(self):
@@ -122,6 +125,7 @@ class IdentityGallery:
             descriptor_labels=self.descriptor_labels.to(device),
             prototypes=self.prototypes.to(device),
             prototype_labels=self.prototype_labels.to(device),
+            dominance=self.dominance,
         )
 
     def prototype_index(self, labels):
@@ -192,6 +196,7 @@ class IdentityGallery:
             descriptor_labels=self.descriptor_labels.detach().cpu().numpy(),
             prototypes=self.prototypes.detach().cpu().numpy(),
             prototype_labels=self.prototype_labels.detach().cpu().numpy(),
+            dominance=self.dominance or '',
         )
         return path
 
@@ -204,6 +209,7 @@ class IdentityGallery:
                 descriptor_labels=torch.from_numpy(data['descriptor_labels']),
                 prototypes=torch.from_numpy(data['prototypes']),
                 prototype_labels=torch.from_numpy(data['prototype_labels']),
+                dominance=(str(data['dominance'].item()) or None) if 'dominance' in data else None,
             )
         return gallery.to(device) if device is not None else gallery
 
@@ -246,6 +252,7 @@ def register_gallery(model, dataset, bank, device, batch_size=64,
         descriptor_labels=labels.to(device),
         prototypes=prototypes.to(device),
         prototype_labels=unique_labels.to(device),
+        dominance=dominance,
     )
 
 
@@ -298,7 +305,11 @@ class AnchorCorrectionDefense:
     """
 
     def __init__(self, model, gallery, bank, grid=DEFAULT_GRID,
-                 dominance=DEFAULT_DOMINANCE, filter_chunk=8):
+                 dominance=None, filter_chunk=8):
+        if dominance is None:
+            dominance = gallery.dominance or LEGACY_DOMINANCE
+        if gallery.dominance is not None and dominance != gallery.dominance:
+            raise ValueError('查询方向判决与注册图库不一致')
         if gallery.descriptors.shape[1] != _descriptor_dim(bank, grid):
             raise ValueError('图库描述子维度与当前 Gabor 配置不一致')
         self.model = model.eval()
